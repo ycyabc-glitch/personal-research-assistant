@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:personal-research:validation-run:1",
+  "title": "ValidationRun",
+  "description": "N02 ValidationRun 运行时结构契约：收窄 layer_results 为 passed/failed/not_run，冻结 9 键 input_hashes、critical_question_coverage 与 delivery_eligibility。V0/V1/V4 硬阻断、reviewed 不降级与交付前短事务核对由验证与交付服务执行。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "validation_run_id",
+    "project_id",
+    "report_revision_id",
+    "validation_policy_id",
+    "policy",
+    "review_level",
+    "layer_results",
+    "findings",
+    "critical_question_coverage",
+    "unresolved_finding_ids",
+    "delivery_eligibility",
+    "input_hashes",
+    "created_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "validation_run_id": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "project_id": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "report_revision_id": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "validation_policy_id": {
+      "$ref": "#/$defs/nonEmptyString"
+    },
+    "policy": {
+      "enum": ["exploratory", "standard", "reviewed"]
+    },
+    "review_level": {
+      "enum": ["model_assisted", "human_reviewed_scoped"]
+    },
+    "layer_results": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["V0", "V1", "V2", "V3", "V4"],
+      "properties": {
+        "V0": { "$ref": "#/$defs/layerResult" },
+        "V1": { "$ref": "#/$defs/layerResult" },
+        "V2": { "$ref": "#/$defs/layerResult" },
+        "V3": { "$ref": "#/$defs/layerResult" },
+        "V4": { "$ref": "#/$defs/layerResult" }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/validationFinding"
+      }
+    },
+    "critical_question_coverage": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/questionCoverage"
+      }
+    },
+    "unresolved_finding_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    },
+    "delivery_eligibility": {
+      "enum": ["complete", "partial_only", "blocked"]
+    },
+    "input_hashes": {
+      "$ref": "#/$defs/inputHashes"
+    },
+    "created_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$"
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "layerResult": {
+      "enum": ["passed", "failed", "not_run"]
+    },
+    "inputHashes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_spec_hash",
+        "snapshot_manifest_hash",
+        "report_tree_hash",
+        "citation_manifest_hash",
+        "artifact_sha256",
+        "validation_policy_hash",
+        "validator_build_hash",
+        "renderer_build_hash",
+        "review_records_set_hash"
+      ],
+      "properties": {
+        "task_spec_hash": { "$ref": "#/$defs/sha256Hex" },
+        "snapshot_manifest_hash": { "$ref": "#/$defs/sha256Hex" },
+        "report_tree_hash": { "$ref": "#/$defs/sha256Hex" },
+        "citation_manifest_hash": { "$ref": "#/$defs/sha256Hex" },
+        "artifact_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "validation_policy_hash": { "$ref": "#/$defs/sha256Hex" },
+        "validator_build_hash": { "$ref": "#/$defs/sha256Hex" },
+        "renderer_build_hash": { "$ref": "#/$defs/sha256Hex" },
+        "review_records_set_hash": { "$ref": "#/$defs/sha256Hex" }
+      }
+    },
+    "questionCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question_id",
+        "is_key",
+        "status",
+        "supporting_claim_revision_ids",
+        "gap_node_ids"
+      ],
+      "properties": {
+        "question_id": { "$ref": "#/$defs/nonEmptyString" },
+        "is_key": { "type": "boolean" },
+        "status": { "enum": ["answered", "partial", "gap"] },
+        "supporting_claim_revision_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "gap_node_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "validationFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "layer",
+        "severity",
+        "target_type",
+        "target_revision_id",
+        "message",
+        "repair_action",
+        "evidence_refs"
+      ],
+      "properties": {
+        "finding_id": { "$ref": "#/$defs/nonEmptyString" },
+        "code": { "$ref": "#/$defs/nonEmptyString" },
+        "layer": { "enum": ["V0", "V1", "V2", "V3", "V4"] },
+        "severity": { "enum": ["blocks_delivery", "blocks_complete_delivery", "warning"] },
+        "target_type": { "$ref": "#/$defs/nonEmptyString" },
+        "target_revision_id": { "$ref": "#/$defs/nonEmptyString" },
+        "message": { "$ref": "#/$defs/nonEmptyString" },
+        "repair_action": {
+          "enum": [
+            "repair_anchor",
+            "revise_claim",
+            "add_evidence",
+            "resolve_scope",
+            "show_conflict",
+            "mark_gap",
+            "rerender",
+            "reauthorize"
+          ]
+        },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "method": { "enum": ["model", "human"] },
+        "reviewer_build": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    }
+  }
+}

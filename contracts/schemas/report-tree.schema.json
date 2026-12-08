@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:personal-research:report-tree:1",
+  "title": "ReportTree",
+  "description": "N02 ReportTree 运行时结构契约（对应 docs/contracts/report-nodes.md 与 research-core/src/types.ts）。node_id 全局唯一、快照封存状态、结论/链接/依赖归属及正文语义扫描由 validateReportTree 与 V0–V2 执行。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "snapshot_id", "nodes"],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/headingNode" },
+          { "$ref": "#/$defs/connectiveNode" },
+          { "$ref": "#/$defs/factNode" },
+          { "$ref": "#/$defs/inferenceNode" },
+          { "$ref": "#/$defs/recommendationNode" },
+          { "$ref": "#/$defs/conflictNode" },
+          { "$ref": "#/$defs/gapNode" },
+          { "$ref": "#/$defs/tableNode" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "headingNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "text"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "heading" },
+        "text": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "connectiveNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "text"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "connective" },
+        "text": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "factNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "claim_revision_id", "evidence_link_revision_ids"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "fact" },
+        "claim_revision_id": { "$ref": "#/$defs/nonEmptyString" },
+        "evidence_link_revision_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "inferenceNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "claim_revision_id", "dependency_ids"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "inference" },
+        "claim_revision_id": { "$ref": "#/$defs/nonEmptyString" },
+        "dependency_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "recommendationNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "claim_revision_id"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "recommendation" },
+        "claim_revision_id": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "conflictNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "N02 §9.4：claim_revision_ids 须满足 (a) ≥2 条不同结论修订，或 (b) 1 条 disputed 结论修订且 evidence_link_revision_ids 同时含至少 1 条 supports 与 1 条 contradicts（跨字段规则由 validateReportTree / V2 校验）。",
+      "required": ["node_id", "type", "claim_revision_ids", "evidence_link_revision_ids"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "conflict" },
+        "claim_revision_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "evidence_link_revision_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "gapNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "question_id", "reason"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "gap" },
+        "question_id": { "$ref": "#/$defs/nonEmptyString" },
+        "reason": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "tableColumn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label"],
+      "properties": {
+        "key": { "$ref": "#/$defs/nonEmptyString" },
+        "label": { "$ref": "#/$defs/nonEmptyString" },
+        "unit": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "tableCell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "value"],
+      "properties": {
+        "key": { "$ref": "#/$defs/nonEmptyString" },
+        "value": { "type": "string" },
+        "claim_revision_id": { "$ref": "#/$defs/nonEmptyString" },
+        "evidence_link_revision_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        }
+      }
+    },
+    "tableNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "type", "columns", "rows"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "type": { "const": "table" },
+        "caption": { "$ref": "#/$defs/nonEmptyString" },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/tableColumn" }
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/tableCell" }
+          }
+        }
+      }
+    }
+  }
+}

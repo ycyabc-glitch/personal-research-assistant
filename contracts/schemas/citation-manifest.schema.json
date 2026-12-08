@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:personal-research:citation-manifest:1",
+  "title": "CitationManifest",
+  "description": "N02 CitationManifest 运行时结构契约（对应 docs/contracts/report-nodes.md §2 与 research-core/src/report.ts）。引用编号连续性、与 ReportTree 及最终产物引用的精确对应由 V1 与 V4 核验。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "report_revision_id", "entries"],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "report_revision_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/citationEntry"
+      }
+    }
+  },
+  "$defs": {
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1
+    },
+    "displayPosition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id"],
+      "properties": {
+        "node_id": { "$ref": "#/$defs/nonEmptyString" },
+        "anchor_label": { "$ref": "#/$defs/nonEmptyString" }
+      }
+    },
+    "citationEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "claim_revision_id",
+        "evidence_link_revision_ids",
+        "anchor_ids",
+        "source_version_ids"
+      ],
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "claim_revision_id": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "evidence_link_revision_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "anchor_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "source_version_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmptyString" }
+        },
+        "display_positions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/displayPosition" }
+        }
+      }
+    }
+  }
+}
