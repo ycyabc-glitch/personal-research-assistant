@@ -42,13 +42,22 @@
   ],
   "contracts": {
     "anchor_schema": "contracts/schemas/evidence-anchor.schema.json",
+    "n02_schemas": [
+      "contracts/schemas/task-spec.schema.json",
+      "contracts/schemas/service-envelope.schema.json",
+      "contracts/schemas/report-tree.schema.json",
+      "contracts/schemas/citation-manifest.schema.json",
+      "contracts/schemas/validation-policy.schema.json",
+      "contracts/schemas/validation-run.schema.json"
+    ],
     "dictionaries": [
       "docs/contracts/object-dictionary.md",
       "docs/contracts/error-codes.md",
       "docs/contracts/report-nodes.md",
-      "docs/contracts/interfaces.md"
+      "docs/contracts/interfaces.md",
+      "docs/contracts/research-loop.md"
     ],
-    "protocol_status": "p0_contract_frozen"
+    "protocol_status": "p0_and_n02_contracts_frozen"
   },
   "research_core": {
     "path": "research-core/",
@@ -65,7 +74,8 @@
       "dependency_dag_checks",
       "snapshot_seal_and_revoke",
       "report_tree_validation_and_citation_manifest",
-      "operations_idempotency_layer"
+      "operations_idempotency_layer",
+      "schema_v1_to_v2_migrations_and_revision_mapping"
     ],
     "not_implemented": [
       "validation_service_v0_v4",
@@ -76,10 +86,9 @@
     ],
     "check_command": "npm install && npm run typecheck && npm test",
     "integration_pending": [
-      "operations_public_barrel_export",
       "operations_runtime_and_task_wiring"
     ],
-    "implementation_scope": "Module implementations and test definitions; not an end-to-end runtime or acceptance result."
+    "implementation_scope": "Module implementations, v1->v2 migration layer, and test definitions; not an end-to-end runtime or acceptance result."
   },
   "planned_components": [
     "openclaw_adapter",
@@ -88,5 +97,5 @@
   ],
   "runtime_implemented": false,
   "automatic_installation": false,
-  "status_basis_commit": "e1b3bc327b4ca122af4ef69cceb26c6ffd642d78"
+  "status_basis_commit": "de555fb"
 }

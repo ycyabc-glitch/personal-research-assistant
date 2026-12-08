@@ -135,7 +135,7 @@ const visible = listVisibleContentObjects(db, project.project_id);
 
 ## 操作记录与幂等层（P5，基础模块）
 
-`src/operations.ts` 基于 P2 SQLite 与短事务实现操作记录，不自行执行外部动作。已有 `test/operations.test.ts`；当前模块尚未由 `src/index.ts` 再导出，调用方需直接从 `src/operations.ts` 导入。
+`src/operations.ts` 基于 P2 SQLite 与短事务实现操作记录，不自行执行外部动作。已有 `test/operations.test.ts`；现已由 `src/index.ts` 公开再导出（N01，含 `test/index.test.ts` 入口校验）。
 
 - `computeIntentHash` / `beginOperation`：按请求语义生成 hash，同键同语义返回既有操作，同键异义拒绝；新建路径检查 `expected_control_revision`。
 - `claimLease` / `submitResult`：领取租约、递增尝试次数，提交时检查当前 `lease_generation`，拒绝过期结果。
@@ -147,12 +147,20 @@ const visible = listVisibleContentObjects(db, project.project_id);
 
 当前实现不包含自动恢复调度器、宿主工具适配、任务执行器或完整研究流程接线。外部动作须由调用方在数据库写事务之外执行，再登记其结果；尚不能宣称 P5 端到端恢复验收通过。
 
-### 待契约确认的实现口径
+### 已在 N02 契约收敛的操作口径（[research-loop.md §6.4](../docs/contracts/research-loop.md#64-v1--v2-迁移规范旧数据降级与-p5-操作口径收敛)）
 
 - 过期 generation 回执归入 `REVISION_CONFLICT`（`lease_generation_mismatch`）。
 - `reconciling` 仅由 `resolveReconciliation` 离开，不接受直接 `submitResult`。
 - 终态操作的重复回执、取消与 generation 提升返回既有记录，不覆盖已有回执。
-- `markRunning` / `markReconciling` 的 `note` 只检查类型，不持久化；具体字段落点待确认。
-- 幂等键清理以 `updated_at` 为保留期基准；清理窗口由调用方决定。
+- `markRunning` / `markReconciling` 的 `note` 落点已定为 `operation_attempt.note`（接线在 N04 完成）。
+- 幂等键清理（`purgeExpiredIdempotencyKeys`）在接入 v2 外键后须排除仍被 `task_operation`/`operation_attempt`/`task_checkpoint`/`delivery_receipt` 引用的记录（数据库层 `ON DELETE NO ACTION` 兜底，服务层过滤在 N04 完成）。
 
-以上口径记录现有实现，不替代对冻结契约的正式修订。
+## 数据库迁移与修订映射（N02）
+
+`src/migrations/` 落实 [docs/contracts/research-loop.md §6](../docs/contracts/research-loop.md#6-内部持久化表结构映射与迁移规范v1--v2) 的 `v1 → v2` 增量持久化与映射规范，并由 `src/index.ts` 公开再导出：
+
+- `revision-mapping.ts`：`formatSpecRevision` / `parseSpecRevision` / `specRevisionEquals` / `isCanonicalSpecRevisionText` 实现 `task.spec_revision`（整数）与 `research_snapshot.task_spec_revision`（十进制文本）的唯一规范映射，拒绝前导零、符号、前缀与超安全整数。
+- `v2-schema.ts`：增量 DDL 定义 7 张核心恢复/回执表（`validation_policy_revision`、`task_spec_revision`、`task_operation`、`operation_attempt`、`task_checkpoint`、`report_payload`、`delivery_receipt`）与 2 张 N03/N07 配套表（`corpus_member`、`retrieval_record`）、6 个索引与 10 个不可变/写一次触发器。不改动 `src/schema.ts` 的 v1 既有表。
+- `migrate.ts`：`backupAndVerifyDatabase`（`VACUUM INTO` + `PRAGMA quick_check` + `schema_version` 回读）、`scanLegacyV1Database`（只读识别 5 类旧库缺口，绝不静默改写旧快照修订）、`migrateV1ToV2` / `migrateToLatest`（单事务幂等升级至 `schema_version='2'`，拒绝未知或更高版本降级）、`assertV2SchemaReady` 与 `assertSafeToRollbackToV1`（含 v2 业务数据后禁止降版本号回滚）。
+
+对应测试文件：`test/index.test.ts`（N01 入口导出与 E04 烟雾）与 `test/migrations.test.ts`（§6.2–§6.4 与 E14）。运行服务接线与端到端恢复流程仍归 N03–N08。
