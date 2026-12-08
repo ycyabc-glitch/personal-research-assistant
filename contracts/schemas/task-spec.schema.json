@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:personal-research:task-spec:1",
+  "title": "TaskSpec",
+  "description": "N02 不可变任务规格契约（task_spec_revision.spec_object_id 指向的 canonical JSON 对象）。结构校验后，归属、授权与精确版本范围仍由服务层核验。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "spec_revision",
+    "goal",
+    "questions",
+    "corpus_ids",
+    "as_of",
+    "validation_policy_id",
+    "report_template_id",
+    "budget"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "spec_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 1
+    },
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/researchQuestion"
+      }
+    },
+    "corpus_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "pinned_source_version_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "pinned_parse_revision_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "as_of": {
+      "type": ["string", "null"],
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "validation_policy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "report_template_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "output_preferences": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "language": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workflow": {
+          "enum": ["document-reading", "topic-comparison", "topic-research"]
+        }
+      }
+    },
+    "budget": {
+      "$ref": "#/$defs/taskBudget"
+    }
+  },
+  "$defs": {
+    "researchQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question_id", "text", "is_key"],
+      "properties": {
+        "question_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "is_key": {
+          "type": "boolean"
+        }
+      }
+    },
+    "taskBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_model_calls",
+        "max_input_tokens",
+        "max_output_tokens",
+        "max_source_count",
+        "max_source_bytes",
+        "deadline_at"
+      ],
+      "properties": {
+        "max_model_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_source_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_source_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deadline_at": {
+          "type": ["string", "null"],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,9})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        }
+      }
+    }
+  }
+}

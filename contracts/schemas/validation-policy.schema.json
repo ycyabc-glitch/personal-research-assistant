@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:personal-research:validation-policy:1",
+  "title": "ValidationPolicySpec",
+  "description": "N02 不可变验证政策契约（validation_policy_revision.policy_object_id 指向的 canonical JSON 对象）。一个 validation_policy_id 只对应一份不可变政策；集合字段在 canonical 序列化前须按 sortIds 升序排列。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "validation_policy_id",
+    "policy",
+    "key_question_ids",
+    "key_claim_revision_ids",
+    "allow_partial_delivery",
+    "validator_build"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "validation_policy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy": {
+      "enum": ["exploratory", "standard", "reviewed"]
+    },
+    "key_question_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "key_claim_revision_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "allow_partial_delivery": {
+      "type": "boolean"
+    },
+    "validator_build": {
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}
