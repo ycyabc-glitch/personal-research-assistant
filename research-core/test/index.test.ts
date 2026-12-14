@@ -1,0 +1,107 @@
+// N01 公共入口导出校验（research-core/src/index.ts）。
+// 确认 operations（P5）与 migrations（N02）均经公共 barrel 导出且可直接调用（含 E04 幂等烟雾测试）。
+
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+
+import * as core from '../src/index.ts';
+
+function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'pra-index-test-'));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', () => {
+  const expectedFunctions: readonly (keyof typeof core)[] = [
+    // P5 operations
+    'computeIntentHash',
+    'beginOperation',
+    'claimLease',
+    'submitResult',
+    'markRunning',
+    'markReconciling',
+    'resolveReconciliation',
+    'cancelOperation',
+    'bumpGeneration',
+    'inspectOperation',
+    'purgeExpiredIdempotencyKeys',
+    // N02 migrations & revision mapping
+    'isCanonicalSpecRevisionText',
+    'formatSpecRevision',
+    'parseSpecRevision',
+    'specRevisionEquals',
+    'readSchemaVersion',
+    'assertV2SchemaReady',
+    'backupAndVerifyDatabase',
+    'scanLegacyV1Database',
+    'hasV2Data',
+    'assertSafeToRollbackToV1',
+    'migrateV1ToV2',
+    'migrateToLatest',
+  ];
+  for (const name of expectedFunctions) {
+    assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);
+  }
+
+  assert.ok(Array.isArray(core.TRANSPORT_NOISE_KEYS));
+  assert.ok(Array.isArray(core.OPERATION_TERMINAL_STATUSES));
+  assert.equal(core.SCHEMA_VERSION, '1');
+  assert.equal(core.SCHEMA_VERSION_V2, '2');
+  assert.equal(core.V2_REQUIRED_TABLES.length, 9);
+  assert.equal(core.V2_REQUIRED_INDEXES.length, 6);
+  assert.equal(core.V2_REQUIRED_TRIGGERS.length, 10);
+});
+
+test('N01 + E04 烟雾：经公共入口完成建库、迁移、幂等重放与同键冲突拒绝', async () => {
+  await withTempDir(async (dir) => {
+    const dbPath = join(dir, 'research.db');
+    const backupPath = join(dir, 'research.v1.bak.db');
+    const db = core.openDatabase(dbPath);
+    try {
+      await core.initializeSchema(db);
+      const migration = await core.migrateToLatest(db, { backupPath });
+      assert.equal(migration.status, 'migrated');
+      assert.equal(migration.current_version, '2');
+
+      const project = core.createProject(db);
+      const first = await core.beginOperation(db, {
+        project_id: project.project_id,
+        operation_kind: 'source.ingest',
+        idempotency_key: 'idem-index-smoke-1',
+        intent: { command: 'source.ingest', task_id: 'task_1', request_id: 'req-1' },
+      });
+      assert.equal(first.replay, false);
+
+      // 同键同语义（不同 request_id 传输噪声）→ 幂等重放
+      const replay = await core.beginOperation(db, {
+        project_id: project.project_id,
+        operation_kind: 'source.ingest',
+        idempotency_key: 'idem-index-smoke-1',
+        intent: { command: 'source.ingest', task_id: 'task_1', request_id: 'req-2' },
+      });
+      assert.equal(replay.replay, true);
+      assert.equal(replay.operation.operation_id, first.operation.operation_id);
+
+      // 同键不同语义 → IDEMPOTENCY_CONFLICT
+      await assert.rejects(
+        core.beginOperation(db, {
+          project_id: project.project_id,
+          operation_kind: 'source.ingest',
+          idempotency_key: 'idem-index-smoke-1',
+          intent: { command: 'source.ingest', task_id: 'task_2', request_id: 'req-3' },
+        }),
+        (error: unknown) =>
+          error instanceof core.ResearchCoreError && error.code === core.IDEMPOTENCY_CONFLICT,
+      );
+    } finally {
+      db.close();
+    }
+  });
+});
