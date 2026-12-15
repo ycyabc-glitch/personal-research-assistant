@@ -163,4 +163,16 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `v2-schema.ts`：增量 DDL 定义 7 张核心恢复/回执表（`validation_policy_revision`、`task_spec_revision`、`task_operation`、`operation_attempt`、`task_checkpoint`、`report_payload`、`delivery_receipt`）与 2 张 N03/N07 配套表（`corpus_member`、`retrieval_record`）、6 个索引与 10 个不可变/写一次触发器。不改动 `src/schema.ts` 的 v1 既有表。
 - `migrate.ts`：`backupAndVerifyDatabase`（`VACUUM INTO` + `PRAGMA quick_check` + `schema_version` 回读）、`scanLegacyV1Database`（只读识别 5 类旧库缺口，绝不静默改写旧快照修订）、`migrateV1ToV2` / `migrateToLatest`（单事务幂等升级至 `schema_version='2'`，拒绝未知或更高版本降级）、`assertV2SchemaReady` 与 `assertSafeToRollbackToV1`（含 v2 业务数据后禁止降版本号回滚）。
 
-对应测试文件：`test/index.test.ts`（N01 入口导出与 E04 烟雾）与 `test/migrations.test.ts`（§6.2–§6.4 与 E14）。运行服务接线与端到端恢复流程仍归 N03–N08。
+对应测试文件：`test/index.test.ts`（N01 入口导出与 E04 烟雾）与 `test/migrations.test.ts`（§6.2–§6.4 与 E14）。
+
+## 授权上下文与研究对象服务（N03）
+
+`src/persistence/` 与 `src/services/` 落实 N03 可信上下文校验、权限边界与研究对象持久化接线（复用既有 `anchor.ts`、`evidence.ts`、`dependencies.ts`、`snapshot.ts` 纯函数），并由 `src/index.ts` 公开再导出：
+
+- `src/persistence/canonical-objects.ts` / `repositories.ts`：结构化不可变对象按 canonical JSON 写入 `content_object` 并核验 `object_state='visible'` 与 `sha256`；提供项目隔离的事务内 SQLite 读写仓库、预算实时聚合与来源 lineage 根链解析（A12）。
+- `src/services/context.ts`：`RequestContext` 与 `WriteControl` 严格白名单校验（`additionalProperties: false`）、实时 `project.policy_epoch` 与 `grants` 核验、非模型管理入口保护，以及同步写命令的单事务幂等执行器（重放时复查当前读取与非删除权限）。
+- `src/services/tasks.ts`：`registerValidationPolicy`、`addCorpusSourceVersion` / `removeCorpusSourceVersion`、`createResearchTask`（`research.create`）、`reviseResearchTask`（`research.revise`，同步递增受影响在途操作的 `lease_generation`，禁止取消关键问题地位）与 `inspectResearchTask`（`research.inspect`）。
+- `src/services/evidence.ts`：`createEvidenceAnchorService`（`evidence.anchor.create`）、`proposeClaimService`（`claim.propose`，含 A14 修订与推断依赖）、`proposeEvidenceLinkService`（`evidence.link.propose`，含 A10 范围校验）、`registerReviewRecordService`（含拓扑序后代影响传播）、`addClaimDependencyService`（A13 DAG 环拒绝）与 `inspectClaimEvidenceSummary`（独立来源链计数）；同时 `src/evidence.ts` 的 `computeEpistemicStatus` 已按 [research-loop.md §9](../docs/contracts/research-loop.md#9-重大未处理冲突判定契约n02-冻结) 收敛复核权限阶梯与 `inference` 直接反驳判定。
+- `src/services/snapshots.ts`：`sealSnapshotService`（`snapshot.seal`，使用 §6.3 规范十进制 `task_spec_revision`）、`revokeSnapshotService` 与 `inspectSnapshotService`（撤权/删除后立即返回 `ACCESS_REVOKED`，D09/E09）。
+
+对应测试文件：`test/services-n03.test.ts`（覆盖 E01、E03、E09、E13、重启读回同一修订与事务原子性）及 `test/evidence.test.ts` 新增 §9 用例。异步操作编排与恢复（N04）、报告保存与渲染（N05）、V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 验收（N08–N10）尚未实现。

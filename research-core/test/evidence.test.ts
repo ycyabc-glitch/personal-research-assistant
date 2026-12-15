@@ -613,3 +613,132 @@ test('A12：同一原始来源的转载只算一条链，不得用链接数放�
     'link_missing_chain_mapping',
   );
 });
+
+// ---------------------------------------------------------------------------
+// N02 §9 重大未处理冲突判定规则（权限阶梯 / reviewed 驳回 / inference 直接反驳）
+// ---------------------------------------------------------------------------
+
+test('N02 §9.1–§9.2：模型 rejected 不可推翻人工 passed_human 反驳；人工更晚 rejected 可推翻', () => {
+  const { claim, anchorsById } = epistemicSetup();
+  const support = makeLink(claim.claim_revision_id, ['anc_1'], 'supports', { evidence_link_revision_id: 'elr_s_h' });
+  const contradict = makeLink(claim.claim_revision_id, ['anc_1'], 'contradicts', { evidence_link_revision_id: 'elr_c_h' });
+
+  const humanConfirmedThenModelRejected = new Map([
+    [support.evidence_link_revision_id, [makeReview(support.evidence_link_revision_id, 'passed_model', 'model')]],
+    [
+      contradict.evidence_link_revision_id,
+      [
+        makeReview(contradict.evidence_link_revision_id, 'passed_human', 'human', {
+          review_id: 'rev_h1',
+          reviewed_at: '2026-12-08T10:00:00.000Z',
+        }),
+        makeReview(contradict.evidence_link_revision_id, 'rejected', 'model', {
+          review_id: 'rev_m2',
+          reviewed_at: '2026-12-08T11:00:00.000Z',
+        }),
+      ],
+    ],
+  ]);
+  assert.equal(
+    computeEpistemicStatus(claim, [support, contradict], anchorsById, humanConfirmedThenModelRejected, {
+      policy: 'model_assisted',
+    }),
+    'disputed',
+  );
+
+  // 人工给出更晚的 rejected → 允许推翻人工反驳，恢复 supported
+  const humanOverridden = new Map([
+    [support.evidence_link_revision_id, [makeReview(support.evidence_link_revision_id, 'passed_model', 'model')]],
+    [
+      contradict.evidence_link_revision_id,
+      [
+        makeReview(contradict.evidence_link_revision_id, 'passed_human', 'human', {
+          review_id: 'rev_h1',
+          reviewed_at: '2026-12-08T10:00:00.000Z',
+        }),
+        makeReview(contradict.evidence_link_revision_id, 'rejected', 'human', {
+          review_id: 'rev_h2',
+          reviewed_at: '2026-12-08T12:00:00.000Z',
+        }),
+      ],
+    ],
+  ]);
+  assert.equal(
+    computeEpistemicStatus(claim, [support, contradict], anchorsById, humanOverridden, {
+      policy: 'model_assisted',
+    }),
+    'supported',
+  );
+});
+
+test('N02 §9.1：human_reviewed_scoped 下模型 rejected 不可驳回反驳；人工 rejected 可驳回', () => {
+  const { claim, anchorsById } = epistemicSetup();
+  const support = makeLink(claim.claim_revision_id, ['anc_1'], 'supports', { evidence_link_revision_id: 'elr_sr' });
+  const contradict = makeLink(claim.claim_revision_id, ['anc_1'], 'contradicts', { evidence_link_revision_id: 'elr_cr' });
+
+  const modelRejects = new Map([
+    [support.evidence_link_revision_id, [makeReview(support.evidence_link_revision_id, 'passed_human', 'human')]],
+    [contradict.evidence_link_revision_id, [makeReview(contradict.evidence_link_revision_id, 'rejected', 'model')]],
+  ]);
+  assert.equal(
+    computeEpistemicStatus(claim, [support, contradict], anchorsById, modelRejects, {
+      policy: 'human_reviewed_scoped',
+    }),
+    'disputed',
+  );
+
+  const humanRejects = new Map([
+    [support.evidence_link_revision_id, [makeReview(support.evidence_link_revision_id, 'passed_human', 'human')]],
+    [contradict.evidence_link_revision_id, [makeReview(contradict.evidence_link_revision_id, 'rejected', 'human')]],
+  ]);
+  assert.equal(
+    computeEpistemicStatus(claim, [support, contradict], anchorsById, humanRejects, {
+      policy: 'human_reviewed_scoped',
+    }),
+    'supported',
+  );
+});
+
+test('N02 §9.3：inference 前提完备但自身挂未驳回直接 contradicts → disputed；驳回后恢复 derived', () => {
+  const { anchorsById } = epistemicSetup();
+  const parent = makeClaim({
+    claim_id: 'clm_p',
+    claim_revision_id: 'cr_parent',
+    kind: 'reported_fact',
+    epistemic_status: 'supported',
+  });
+  const inference = makeClaim({
+    claim_id: 'clm_i',
+    claim_revision_id: 'cr_inf',
+    kind: 'inference',
+  });
+  const dep = makeDependency('cr_parent', 'cr_inf', { claim_dependency_id: 'dep_i', rationale: '由前提推导' });
+  const directContradict = makeLink('cr_inf', ['anc_1'], 'contradicts', {
+    evidence_link_revision_id: 'elr_inf_ct',
+  });
+  const revisionsById = new Map([
+    [parent.claim_revision_id, parent],
+    [inference.claim_revision_id, inference],
+  ]);
+
+  assert.equal(
+    computeEpistemicStatus(inference, [directContradict], anchorsById, new Map(), {
+      policy: 'model_assisted',
+      dependencies: [dep],
+      revisions_by_id: revisionsById,
+    }),
+    'disputed',
+  );
+
+  const rejectedMap = new Map([
+    [directContradict.evidence_link_revision_id, [makeReview(directContradict.evidence_link_revision_id, 'rejected', 'model')]],
+  ]);
+  assert.equal(
+    computeEpistemicStatus(inference, [directContradict], anchorsById, rejectedMap, {
+      policy: 'model_assisted',
+      dependencies: [dep],
+      revisions_by_id: revisionsById,
+    }),
+    'derived',
+  );
+});

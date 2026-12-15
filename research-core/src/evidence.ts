@@ -390,6 +390,8 @@ export interface EpistemicComputeOptions {
   dependencies?: readonly ClaimDependency[];
   /** 结论修订索引；用于检查依赖的父修订存在及其状态。 */
   revisions_by_id?: ReadonlyMap<string, ClaimRevision>;
+  /** 可选版本索引：用于 §9.1 规则 1 判断反驳锚点是否因版本/范围错配而非同范围直接冲突。 */
+  version_index?: ReadonlyMap<string, SourceVersionFreshnessInfo>;
 }
 
 /**
@@ -430,15 +432,57 @@ function linkPassesPolicy(
 }
 
 /**
- * 反驳是否"未处理"。
- * 待契约确认口径：当前实现把"已处理/已解释差异"定义为——存在 judgement='rejected' 的复核
- * （即该反驳被复核驳回）；无复核、全部 needs_review、或 passed_*（反驳成立）均视为未处理。
- * "解释差异"若未来需要支持显式说明字段（如 qualifies 链接或 review rationale 引用），
- * 需先在契约中冻结数据形状。
+ * 反驳链接是否属于 §9.1 规则 1 的“版本/范围错配（非同范围直接冲突）”。
+ * 仅当调用方传入 version_index 且 claim.scope.version 已声明、锚点版本明确已知且与 scope.version 不一致
+ * （或被 exclude_version 显式排除）时返回 true；其余情形按同范围处理（保守不放行）。
+ */
+function contradictionIsVersionScopeMismatch(
+  claim: ClaimRevision,
+  link: EvidenceLinkRevision,
+  anchorsById: ReadonlyMap<string, EvidenceAnchor>,
+  versionIndex?: ReadonlyMap<string, SourceVersionFreshnessInfo>,
+): boolean {
+  if (versionIndex === undefined) {
+    return false;
+  }
+  const hasExplicitVersionConstraint =
+    claim.scope.version !== undefined ||
+    (claim.scope.conditions ?? []).some((c) => c.trim().startsWith('exclude_version:'));
+  if (!hasExplicitVersionConstraint) {
+    return false;
+  }
+  let mismatchedCount = 0;
+  for (const anchorId of link.anchor_ids) {
+    const anchor = anchorsById.get(anchorId);
+    if (!anchor) {
+      return false;
+    }
+    const label = versionIndex.get(anchor.source_version_id)?.version_label;
+    if (typeof label !== 'string' || label.length === 0) {
+      return false; // 版本未知不跳过冲突判定
+    }
+    const excluded = conditionExcludesVersion(claim.scope, label);
+    const versionDiffers = claim.scope.version !== undefined && label !== claim.scope.version;
+    if (excluded || versionDiffers) {
+      mismatchedCount += 1;
+    }
+  }
+  return mismatchedCount > 0 && mismatchedCount === link.anchor_ids.length;
+}
+
+/**
+ * 反驳是否“未处理”（N02 docs/contracts/research-loop.md §9.1–§9.2 冻结口径）：
+ *   1. 无复核或仅 needs_review → 未处理（保守阻断 supported，防止不复核绕过冲突）；
+ *   2. 存在人工确认的 passed_human → 模型 method='model' 的 rejected 绝不可推翻人工结论，
+ *      仅当存在时间不早于最新 passed_human 的 method='human' 且 judgement='rejected' 时才算已驳回；
+ *   3. human_reviewed_scoped 政策下，驳回反驳必须由 method='human' 且 judgement='rejected' 给出；
+ *   4. model_assisted 政策下（且无未推翻的 passed_human），任意 method 的 judgement='rejected'
+ *      视为已驳回。
  */
 function contradictionUnresolved(
   linkId: string,
   reviews: readonly ReviewRecord[],
+  policy: ReviewLevel,
 ): boolean {
   const relevant = reviews.filter(
     (review) =>
@@ -446,27 +490,48 @@ function contradictionUnresolved(
       review.subject_revision_id === linkId,
   );
   if (relevant.length === 0) {
-    return true; // 未复核的反驳即未处理
+    return true;
+  }
+
+  let latestPassedHumanMs = Number.NEGATIVE_INFINITY;
+  for (const review of relevant) {
+    if (review.method === 'human' && review.judgement === 'passed_human') {
+      const ts = Date.parse(review.reviewed_at);
+      if (Number.isFinite(ts) && ts > latestPassedHumanMs) {
+        latestPassedHumanMs = ts;
+      }
+    }
+  }
+
+  if (latestPassedHumanMs !== Number.NEGATIVE_INFINITY) {
+    // 存在人工确认成立的反驳：只有人工给出且时间不早于该确认的 rejected 才可推翻（§9.2 路径 A）。
+    const overriddenByHuman = relevant.some((review) => {
+      if (review.method !== 'human' || review.judgement !== 'rejected') {
+        return false;
+      }
+      const ts = Date.parse(review.reviewed_at);
+      return Number.isFinite(ts) && ts >= latestPassedHumanMs;
+    });
+    return !overriddenByHuman;
+  }
+
+  if (policy === 'human_reviewed_scoped') {
+    return !relevant.some((review) => review.method === 'human' && review.judgement === 'rejected');
   }
   return !relevant.some((review) => review.judgement === 'rejected');
 }
 
 /**
- * 按 §4.3 判定表计算 epistemic_status（服务计算，不接受调用方给定，§4.2）：
- *   1. kind='inference'：前提依赖完整（存在至少一条 child 为该修订的依赖；每个依赖的
- *      父修订存在、epistemic_status 为 supported/derived、推导说明非空）→ 'derived'；
- *      否则 'insufficient'（前提不全即"仍待复核"，不能显示为直接资料事实）。
+ * 按 §4.3 判定表与 N02 research-loop.md §9 冻结规则计算 epistemic_status（服务计算，不接受调用方给定）：
+ *   1. kind='inference'：前提依赖完整（至少一条 child 为该修订的依赖；每个依赖的父修订存在、
+ *      epistemic_status 为 supported/derived、推导说明非空）：
+ *      - 若前提不全 → 'insufficient'；
+ *      - 若前提完整但自身挂有未驳回的直接 contradicts 链接 → 'disputed'（§9.3）；
+ *      - 否则 → 'derived'。
  *   2. 其余 kind：至少一条 relation='supports' 的链接锚点可解析且按政策通过复核，
- *      且无未处理重大矛盾 → 'supported'；
- *   3. 同一适用范围存在支持与反驳且未解释差异 → 'disputed'
- *      （链接绑定同一 claim_revision，故"同一适用范围"按同一修订成立）；
- *   4. 只有 context_only、无有效证据或仍待复核 → 'insufficient'。
- *
- * 口径说明（待契约确认）：
- *   - inference 依赖完整即返回 'derived'，不再叠加 disputed 判定（§4.2：inference 必须依赖
- *     已有结论修订，其性质是推断）；
- *   - 只有反驳而无通过的支持 → 'insufficient'（§4.3 表 disputed 行要求"支持与反驳并存"）；
- *   - qualifies 不视为矛盾，不阻断 supported（其语义是限定条件，差异呈现由报告层处理）。
+ *      且无同范围未处理重大冲突 → 'supported'；
+ *   3. 同一适用范围存在通过支持与未驳回反驳（含待复核反驳）→ 'disputed'；
+ *   4. 只有 context_only、只有反驳无通过支持、无有效证据或仍待复核 → 'insufficient'。
  */
 export function computeEpistemicStatus(
   claim: ClaimRevision,
@@ -476,6 +541,19 @@ export function computeEpistemicStatus(
   opts: EpistemicComputeOptions,
 ): EpistemicStatus {
   const ownLinks = links.filter((link) => link.claim_revision_id === claim.claim_revision_id);
+
+  const hasUnresolvedContradiction = (): boolean =>
+    ownLinks.some(
+      (link) =>
+        link.relation === 'contradicts' &&
+        linkAnchorsResolvable(link, anchorsById) &&
+        !contradictionIsVersionScopeMismatch(claim, link, anchorsById, opts.version_index) &&
+        contradictionUnresolved(
+          link.evidence_link_revision_id,
+          reviewsByLinkId.get(link.evidence_link_revision_id) ?? [],
+          opts.policy,
+        ),
+    );
 
   if (claim.kind === 'inference') {
     const ownDependencies = (opts.dependencies ?? []).filter(
@@ -493,7 +571,10 @@ export function computeEpistemicStatus(
         }
         return parent.epistemic_status === 'supported' || parent.epistemic_status === 'derived';
       });
-    return complete ? 'derived' : 'insufficient';
+    if (!complete) {
+      return 'insufficient';
+    }
+    return hasUnresolvedContradiction() ? 'disputed' : 'derived';
   }
 
   const passedSupports = ownLinks.filter(
@@ -503,19 +584,10 @@ export function computeEpistemicStatus(
       linkPassesPolicy(link, reviewsByLinkId.get(link.evidence_link_revision_id) ?? [], opts.policy),
   );
   if (passedSupports.length === 0) {
-    // 只有 context_only、无有效证据或仍待复核（§4.3 表）。
+    // 只有 context_only、只有反驳无通过支持、无有效证据或仍待复核（§4.3 表、§9.3）。
     return 'insufficient';
   }
-  const unresolvedContradictions = ownLinks.filter(
-    (link) =>
-      link.relation === 'contradicts' &&
-      linkAnchorsResolvable(link, anchorsById) &&
-      contradictionUnresolved(
-        link.evidence_link_revision_id,
-        reviewsByLinkId.get(link.evidence_link_revision_id) ?? [],
-      ),
-  );
-  return unresolvedContradictions.length > 0 ? 'disputed' : 'supported';
+  return hasUnresolvedContradiction() ? 'disputed' : 'supported';
 }
 
 // ---------------------------------------------------------------------------
