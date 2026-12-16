@@ -16,8 +16,9 @@ import path from 'node:path';
 
 import { DatabaseSync } from 'node:sqlite';
 
-import { openDatabase } from '../src/storage.ts';
+import { openDatabase, withTransaction } from '../src/storage.ts';
 import { initializeSchema } from '../src/schema.ts';
+import { migrateToLatest } from '../src/migrations/index.ts';
 import {
   IDEMPOTENCY_CONFLICT,
   REVISION_CONFLICT,
@@ -27,15 +28,20 @@ import {
 import {
   TRANSPORT_NOISE_KEYS,
   beginOperation,
+  beginOperationInTx,
   bumpGeneration,
   cancelOperation,
   claimLease,
+  claimLeaseInTx,
   inspectOperation,
   markReconciling,
   markRunning,
+  markRunningInTx,
   purgeExpiredIdempotencyKeys,
+  requeueInterruptedOperationInTx,
   resolveReconciliation,
   submitResult,
+  submitResultInTx,
 } from '../src/operations.ts';
 
 const NOW = '2026-01-01T00:00:00.000Z';
@@ -891,5 +897,148 @@ test('事务回滚：submitResult 写入被注入失败 → 状态与 attempt �
       receipt: { ok: true },
     });
     assert.equal(done.status, 'succeeded');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// N04（N02 §6.4）：*InTx 单事务组合、v2 note 落盘与 purge 引用保护
+// ---------------------------------------------------------------------------
+
+test('N04 *InTx 组合：在同一 withTransaction 内串联 begin/claim/running/submit 且异常整笔回滚', async () => {
+  await withDb(async ({ db }) => {
+    seedProject(db, 'prj_1');
+
+    // 异常时整笔回滚，不留半行。
+    await assert.rejects(
+      withTransaction(db, () => {
+        const begun = beginOperationInTx(db, {
+          project_id: 'prj_1',
+          operation_kind: 'source.ingest',
+          intent: { step: 'rollback-check' },
+          idempotency_key: 'k-tx-rollback',
+        });
+        claimLeaseInTx(db, { project_id: 'prj_1', operation_id: begun.operation.operation_id });
+        markRunningInTx(db, { project_id: 'prj_1', operation_id: begun.operation.operation_id });
+        throw new Error('boom-after-mark-running');
+      }),
+      /boom-after-mark-running/,
+    );
+    assert.equal(count(db, `SELECT COUNT(*) AS n FROM operation WHERE idempotency_key = 'k-tx-rollback'`), 0);
+
+    // 正常单事务组合成功，且 requeueInterruptedOperationInTx 推进 generation 并回置 accepted。
+    const opId = await withTransaction(db, () => {
+      const begun = beginOperationInTx(db, {
+        project_id: 'prj_1',
+        operation_kind: 'source.ingest',
+        intent: { step: 'atomic-ok' },
+        idempotency_key: 'k-tx-ok',
+      });
+      claimLeaseInTx(db, { project_id: 'prj_1', operation_id: begun.operation.operation_id });
+      markRunningInTx(db, { project_id: 'prj_1', operation_id: begun.operation.operation_id });
+      const requeued = requeueInterruptedOperationInTx(db, {
+        project_id: 'prj_1',
+        operation_id: begun.operation.operation_id,
+      });
+      assert.equal(requeued.status, 'accepted');
+      assert.equal(requeued.lease_generation, 1);
+      submitResultInTx(db, {
+        project_id: 'prj_1',
+        operation_id: begun.operation.operation_id,
+        lease_generation: 1,
+        outcome: 'succeeded',
+        receipt: { atomic: true },
+      });
+      return begun.operation.operation_id;
+    });
+    const inspected = inspectOperation(db, { project_id: 'prj_1', operation_id: opId });
+    assert.equal(inspected.status, 'succeeded');
+    assert.equal(inspected.lease_generation, 1);
+    assert.deepEqual(inspected.receipt, { atomic: true });
+  });
+});
+
+test('N04 v2：markRunning / markReconciling 将 note 持久化至 operation_attempt.note，purge 保护被引用的 operation', async () => {
+  await withDb(async ({ db, dir }) => {
+    await migrateToLatest(db, { backupPath: path.join(dir, 'v1.bak.db') });
+    seedProject(db, 'prj_1');
+
+    // 操作 1：有 operation_attempt 引用（不应被 purge 删除，且 note 写入 operation_attempt.note）
+    const linkedOpId = await beginSeed(db, 'k-v2-linked');
+    const lease = await claimLease(db, { project_id: 'prj_1', operation_id: linkedOpId });
+    const fp = 'a'.repeat(64);
+    db.prepare(
+      `INSERT INTO operation_attempt (
+         project_id, operation_id, attempt, generation, control_revision, policy_epoch,
+         request_fingerprint, side_effect_class, dispatched_at, external_request_id,
+         result_object_id, result_hash, budget_reserved, budget_settled, budget_state,
+         status, note, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 0, 'epoch-0', ?, 'external_side_effect', ?, NULL, NULL, NULL, ?, NULL, 'reserved', 'running', NULL, ?, ?)`,
+    ).run(
+      'prj_1',
+      linkedOpId,
+      lease.attempt,
+      lease.lease_generation,
+      fp,
+      NOW,
+      '{"input_tokens":0,"model_calls":1,"output_tokens":0,"source_bytes":0,"source_count":0}',
+      NOW,
+      NOW,
+    );
+
+    await markRunning(db, {
+      project_id: 'prj_1',
+      operation_id: linkedOpId,
+      note: 'running-attempt-note',
+    });
+    let attemptRow = db
+      .prepare(`SELECT note FROM operation_attempt WHERE project_id = 'prj_1' AND operation_id = ? AND attempt = ?`)
+      .get(linkedOpId, lease.attempt) as { note: string | null };
+    assert.equal(attemptRow.note, 'running-attempt-note');
+
+    await markReconciling(db, {
+      project_id: 'prj_1',
+      operation_id: linkedOpId,
+      note: 'reconciling-timeout-note',
+    });
+    attemptRow = db
+      .prepare(`SELECT note FROM operation_attempt WHERE project_id = 'prj_1' AND operation_id = ? AND attempt = ?`)
+      .get(linkedOpId, lease.attempt) as { note: string | null };
+    assert.equal(attemptRow.note, 'reconciling-timeout-note');
+
+    await resolveReconciliation(db, {
+      project_id: 'prj_1',
+      operation_id: linkedOpId,
+      outcome: 'succeeded',
+      receipt: { reconciled: true },
+    });
+
+    // 操作 2：无任何 v2 表引用的独立过期终态操作（应被 purge 删除）
+    const unlinkedOpId = await beginSeed(db, 'k-v2-unlinked');
+    await submitResult(db, {
+      project_id: 'prj_1',
+      operation_id: unlinkedOpId,
+      lease_generation: 0,
+      outcome: 'succeeded',
+    });
+
+    // 回拨两行 updated_at 至过期时间
+    for (const id of [linkedOpId, unlinkedOpId]) {
+      db.prepare(`UPDATE operation SET updated_at = ? WHERE project_id = 'prj_1' AND operation_id = ?`).run(
+        '2025-01-01T00:00:00.000Z',
+        id,
+      );
+    }
+
+    const deleted = await purgeExpiredIdempotencyKeys(db, {
+      project_id: 'prj_1',
+      before: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(deleted, 1, '仅删除无 v2 引用的过期终态操作，不触发 FK 违规');
+    assert.equal(inspectOperation(db, { project_id: 'prj_1', operation_id: linkedOpId }).status, 'succeeded');
+    await rejectsWithCode(
+      () => inspectOperation(db, { project_id: 'prj_1', operation_id: unlinkedOpId }),
+      VALIDATION_BLOCKED,
+      (error) => assert.equal(error.details.reason, 'operation_not_found'),
+    );
   });
 });

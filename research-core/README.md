@@ -147,13 +147,13 @@ const visible = listVisibleContentObjects(db, project.project_id);
 
 当前实现不包含自动恢复调度器、宿主工具适配、任务执行器或完整研究流程接线。外部动作须由调用方在数据库写事务之外执行，再登记其结果；尚不能宣称 P5 端到端恢复验收通过。
 
-### 已在 N02 契约收敛的操作口径（[research-loop.md §6.4](../docs/contracts/research-loop.md#64-v1--v2-迁移规范旧数据降级与-p5-操作口径收敛)）
+### 已在 N02/N04 落地收敛的操作口径（[research-loop.md §6.4](../docs/contracts/research-loop.md#64-v1--v2-迁移规范旧数据降级与-p5-操作口径收敛)）
 
 - 过期 generation 回执归入 `REVISION_CONFLICT`（`lease_generation_mismatch`）。
-- `reconciling` 仅由 `resolveReconciliation` 离开，不接受直接 `submitResult`。
+- `reconciling` 仅由 `resolveReconciliation` 离开，不接受直接 `submitResult` 或 `claimLease`。
 - 终态操作的重复回执、取消与 generation 提升返回既有记录，不覆盖已有回执。
-- `markRunning` / `markReconciling` 的 `note` 落点已定为 `operation_attempt.note`（接线在 N04 完成）。
-- 幂等键清理（`purgeExpiredIdempotencyKeys`）在接入 v2 外键后须排除仍被 `task_operation`/`operation_attempt`/`task_checkpoint`/`delivery_receipt` 引用的记录（数据库层 `ON DELETE NO ACTION` 兜底，服务层过滤在 N04 完成）。
+- `markRunning` / `markReconciling` 的 `note` 在 v2 库且当前尝试行存在时落盘至 `operation_attempt.note`（v1 库零破坏兼容）。
+- 幂等键清理（`purgeExpiredIdempotencyKeys`）在 v2 库自动通过 `NOT EXISTS` 排除仍被 `task_operation`、`operation_attempt`、`task_checkpoint`、`delivery_receipt` 引用的记录；`src/operations.ts` 同时导出 `*InTx` 事务内原语供 N04 T1/T2 单事务组合。
 
 ## 数据库迁移与修订映射（N02）
 
@@ -169,10 +169,17 @@ const visible = listVisibleContentObjects(db, project.project_id);
 
 `src/persistence/` 与 `src/services/` 落实 N03 可信上下文校验、权限边界与研究对象持久化接线（复用既有 `anchor.ts`、`evidence.ts`、`dependencies.ts`、`snapshot.ts` 纯函数），并由 `src/index.ts` 公开再导出：
 
-- `src/persistence/canonical-objects.ts` / `repositories.ts`：结构化不可变对象按 canonical JSON 写入 `content_object` 并核验 `object_state='visible'` 与 `sha256`；提供项目隔离的事务内 SQLite 读写仓库、预算实时聚合与来源 lineage 根链解析（A12）。
+- `src/persistence/canonical-objects.ts` / `repositories.ts`：结构化不可变对象按 canonical JSON 写入 `content_object` 并核验 `object_state='visible'` 与 `sha256`；提供项目隔离的事务内 SQLite 读写仓库、预算实时聚合、任务操作/尝试持久化与来源 lineage 根链解析（A12）。
 - `src/services/context.ts`：`RequestContext` 与 `WriteControl` 严格白名单校验（`additionalProperties: false`）、实时 `project.policy_epoch` 与 `grants` 核验、非模型管理入口保护，以及同步写命令的单事务幂等执行器（重放时复查当前读取与非删除权限）。
 - `src/services/tasks.ts`：`registerValidationPolicy`、`addCorpusSourceVersion` / `removeCorpusSourceVersion`、`createResearchTask`（`research.create`）、`reviseResearchTask`（`research.revise`，同步递增受影响在途操作的 `lease_generation`，禁止取消关键问题地位）与 `inspectResearchTask`（`research.inspect`）。
 - `src/services/evidence.ts`：`createEvidenceAnchorService`（`evidence.anchor.create`）、`proposeClaimService`（`claim.propose`，含 A14 修订与推断依赖）、`proposeEvidenceLinkService`（`evidence.link.propose`，含 A10 范围校验）、`registerReviewRecordService`（含拓扑序后代影响传播）、`addClaimDependencyService`（A13 DAG 环拒绝）与 `inspectClaimEvidenceSummary`（独立来源链计数）；同时 `src/evidence.ts` 的 `computeEpistemicStatus` 已按 [research-loop.md §9](../docs/contracts/research-loop.md#9-重大未处理冲突判定契约n02-冻结) 收敛复核权限阶梯与 `inference` 直接反驳判定。
 - `src/services/snapshots.ts`：`sealSnapshotService`（`snapshot.seal`，使用 §6.3 规范十进制 `task_spec_revision`）、`revokeSnapshotService` 与 `inspectSnapshotService`（撤权/删除后立即返回 `ACCESS_REVOKED`，D09/E09）。
 
-对应测试文件：`test/services-n03.test.ts`（覆盖 E01、E03、E09、E13、重启读回同一修订与事务原子性）及 `test/evidence.test.ts` 新增 §9 用例。异步操作编排与恢复（N04）、报告保存与渲染（N05）、V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 验收（N08–N10）尚未实现。
+## 异步操作编排与单进程恢复（N04）
+
+`src/services/operations.ts`、`src/services/runner.ts` 与 `src/operations.ts`（`*InTx` 原语）、`src/sources.ts`（`registerIngestedSourceInTx`）落实 [docs/contracts/research-loop.md §1–§5](../docs/contracts/research-loop.md) 的 T1/T2 边界、取消、预算、结果核对与单进程恢复：
+
+- `src/services/operations.ts`：`inspectOperationService`（`operation.inspect`，如实返回六值状态与最新尝试摘要）、`acceptAsyncTaskOperation`（通用 T1 受理与重放鉴权）、`acceptSourceIngestService`（`source.ingest` T1，禁止任意本地路径与 `file://`）、`pauseResearchTaskService`、`cancelResearchTaskService`（`research.cancel`，原子递增 `control_revision` 与受影响操作 `lease_generation` 并保留已派发外部尝试的 `held_unknown` 占用）与 `resumeResearchTaskService`（`research.resume`，严格按 §4 判定外部结果未知与预算/墙钟条件）。
+- `src/services/runner.ts`：`SingleProcessRunner` 基于独占锁文件与 OS 进程存活校验（绝不仅凭超时抢占）提供单进程调度权，串联 `claimAndMarkDispatched`（短事务登记 `operation_attempt`、预留预算与 `dispatched_at`；超预算或超墙钟截止时间原子暂停并抛 `BUDGET_EXHAUSTED`）、事务外执行与 `attachAttemptResultObject`、`markAttemptReconciling`（`RESULT_UNKNOWN` → `reconciling` + `held_unknown`）、`commitOperationResult`（T2 短事务原子校验 `policy_epoch` / `grants` / `lease_generation` / `spec_revision` / `control_revision` 并同事务落盘业务结果与检查点）、`reconcileOperationAttempt`（A24 唯一核对出口及已取消任务事后预算结算）、`recoverTaskOnRestart`（幂等重启判定）与 `executeSourceIngestOperation`（完整异步资料摄入流水线）。
+
+对应测试文件：`test/services-n03.test.ts`、`test/services-n04.test.ts`（含 E04、E05-A/E05-B 真实子进程退出恢复、E06、E07、E12 与单进程锁排他）、`test/operations.test.ts` 新增 v2 用例及 `test/evidence.test.ts` 新增 §9 用例。报告保存与渲染（N05）、V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。

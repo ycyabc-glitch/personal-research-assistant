@@ -29,18 +29,18 @@
 //   - operation_id 宿主/服务生成（'op_' + crypto.randomUUID()），不受调用方指定
 //     （对象字典 §6.1 写入口径，与 src/sources.ts 的 ID 生成约定一致）。
 //
-// 待契约确认（保守实现，统一在此说明）：
-//   - 迟到回执（generation 失配）统一返回 REVISION_CONFLICT（reason='lease_generation_mismatch'）。
-//     §8.3 未为迟到回执单列错误码，按“调用依据的作业租约已变化”归入 REVISION_CONFLICT。
-//   - reconciling 状态不经 submitResult 出口：resolveReconciliation 是唯一出路（A24
-//     禁止盲目重放，§8.3）。上级任务说明另一处把 reconciling 列为可提交状态，本实现
-//     按“禁止盲目重放”的从严口径执行，落点待契约确认。
-//   - 终态操作的重复回执、bumpGeneration、cancelOperation 一律幂等处理：不覆盖已有
-//     receipt、不递增 generation（终态无在途回执可失效），返回当前记录。
-//   - markRunning / markReconciling 的 note 参数只做类型检查，不持久化（operation 表
-//     无备注列；落点待契约确认）。
-//   - 幂等清理以 updated_at（到达当前状态的时点）为保留期基准，比 created_at 保守：
-//     晚完成的操作不会被早截止时间误删。
+// N02 §6.4 收敛口径（docs/contracts/research-loop.md §6.4）：
+//   - 迟到回执（generation 失配）统一返回 REVISION_CONFLICT（reason='lease_generation_mismatch'）；
+//   - reconciling 状态不经 submitResult / claimLease 出口，resolveReconciliation 是唯一出路（A24）；
+//   - 终态操作的重复回执、bumpGeneration、cancelOperation 一律幂等返回当前记录，不覆盖已有
+//     receipt、不递增 generation；
+//   - markRunning / markReconciling 的 note 参数在 v2 表 operation_attempt 存在且当前尝试行存在时
+//     持久化至 operation_attempt.note（不改动 v1 operation 表列；v1 库保持零破坏兼容）；
+//   - purgeExpiredIdempotencyKeys 以 updated_at 为基准，且在 v2 引用表（task_operation、
+//     operation_attempt、task_checkpoint、delivery_receipt）存在时通过 NOT EXISTS 保护仍被
+//     引用的 operation 行不被误删；
+//   - 提供事务内可组合函数（*InTx，接受已开启事务的 DatabaseSync）供 N04 T1/T2 单元工作组合，
+//     公共异步包装签名保持 100% 兼容。
 
 import { randomUUID } from 'node:crypto';
 
@@ -246,21 +246,157 @@ export interface BeginOperationResult {
   replay: boolean;
 }
 
+/** 检查表是否在当前 SQLite 连接中存在（保障 v1/v2 库零破坏兼容）。 */
+function tableExists(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare(`SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(tableName) as { found?: number } | undefined;
+  return row?.found === 1;
+}
+
+/**
+ * N02 §6.4：若 v2 表 operation_attempt 存在且当前尝试行存在，将诊断 note 落盘至
+ * operation_attempt.note（不改动 v1 operation 表列）。
+ */
+function persistAttemptNoteIfPresent(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+  attempt: number,
+  note: string | undefined,
+  updatedAt: string,
+): void {
+  if (note === undefined || attempt < 1 || !tableExists(db, 'operation_attempt')) {
+    return;
+  }
+  db.prepare(
+    `UPDATE operation_attempt
+        SET note = ?, updated_at = ?
+      WHERE project_id = ? AND operation_id = ? AND attempt = ?`,
+  ).run(note, updatedAt, projectId, operationId, attempt);
+}
+
+/** v2 中以 ON DELETE NO ACTION 引用 operation(project_id, operation_id) 的表清单（N02 §6.4）。 */
+const V2_OPERATION_REFERENCING_TABLES = [
+  'task_operation',
+  'operation_attempt',
+  'task_checkpoint',
+  'delivery_receipt',
+] as const;
+
+// ---------------------------------------------------------------------------
+// 事务内操作原语（N02 §6.4：供 N04 T1/T2 UnitOfWork 在同一短事务内组合）
+// ---------------------------------------------------------------------------
+
+/**
+ * 事务内版本 beginOperation（调用方须已处于 BEGIN IMMEDIATE 短事务内）。
+ * 若调用方已在事务外预计算 intentHash，可传入 precomputedIntentHash 避免重复序列化。
+ */
+export function beginOperationInTx(
+  db: DatabaseSync,
+  input: BeginOperationInput,
+  precomputedIntentHash?: string,
+): BeginOperationResult {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_kind, 'operation_kind');
+  assertNonEmpty(input.idempotency_key, 'idempotency_key');
+  if (input.expected_control_revision !== undefined) {
+    assertNonEmpty(input.expected_control_revision.task_id, 'expected_control_revision.task_id');
+    assertNonNegativeInteger(
+      input.expected_control_revision.revision,
+      'expected_control_revision.revision',
+    );
+  }
+  const intentHash =
+    precomputedIntentHash ?? computeIntentHash(input.intent, input.extra_noise_keys ?? []);
+
+  // 1. 项目归属检查（外键也会拒绝，但显式检查给出稳定错误码与 reason）。
+  const project = db
+    .prepare(`SELECT project_id FROM project WHERE project_id = ?`)
+    .get(input.project_id) as { project_id: string } | undefined;
+  if (!project) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `project 不存在：project_id=${input.project_id}`, {
+      details: { reason: 'project_not_found', project_id: input.project_id },
+    });
+  }
+
+  // 2. 幂等比对（§7.4/§8.1：数据库只保证键唯一，语义比较由服务按 intent_hash 执行）。
+  const existing = db
+    .prepare(
+      `SELECT ${OPERATION_COLUMNS} FROM operation WHERE project_id = ? AND idempotency_key = ?`,
+    )
+    .get(input.project_id, input.idempotency_key) as OperationRow | undefined;
+  if (existing) {
+    if (existing.intent_hash === intentHash && existing.operation_kind === input.operation_kind) {
+      // 同键同语义：返回既有 operation_id（replay）。权限核验由调用方负责。
+      return { operation: rowToRecord(existing), replay: true };
+    }
+    // A23：相同幂等键但不同语义 → IDEMPOTENCY_CONFLICT，返回原操作线索，不执行新语义。
+    throw new ResearchCoreError(IDEMPOTENCY_CONFLICT, '相同幂等键对应不同语义请求，不执行新语义', {
+      details: {
+        reason: existing.intent_hash === intentHash ? 'operation_kind_mismatch' : 'intent_hash_mismatch',
+        original_operation_id: existing.operation_id,
+        original_operation_kind: existing.operation_kind,
+        original_intent_hash: existing.intent_hash,
+        original_status: existing.status,
+        provided_operation_kind: input.operation_kind,
+      },
+    });
+  }
+
+  // 3a. expected_control_revision → task.control_revision（§8.1）。
+  if (input.expected_control_revision !== undefined) {
+    const { task_id, revision } = input.expected_control_revision;
+    const taskRow = db
+      .prepare(`SELECT control_revision FROM task WHERE project_id = ? AND task_id = ?`)
+      .get(input.project_id, task_id) as { control_revision: number | bigint } | undefined;
+    if (!taskRow) {
+      throw new ResearchCoreError(
+        REVISION_CONFLICT,
+        `expected_control_revision 引用的 task 不存在：task_id=${task_id}`,
+        {
+          details: { reason: 'task_not_found', project_id: input.project_id, task_id },
+        },
+      );
+    }
+    const currentControlRevision = Number(taskRow.control_revision);
+    if (currentControlRevision !== revision) {
+      throw new ResearchCoreError(REVISION_CONFLICT, 'expected_control_revision 与当前 task.control_revision 不一致', {
+        details: {
+          reason: 'control_revision_mismatch',
+          task_id,
+          expected_revision: revision,
+          current_control_revision: currentControlRevision,
+        },
+      });
+    }
+  }
+
+  // 3b. 插入 accepted 操作行；operation_id 宿主生成，不受调用方指定（字典 §6.1）。
+  const operationId = `op_${randomUUID()}`;
+  const now = nowIso();
+  db.prepare(
+    `INSERT INTO operation (project_id, operation_id, operation_kind, idempotency_key,
+                            intent_hash, status, lease_generation, attempt, receipt,
+                            created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'accepted', 0, 0, NULL, ?, ?)`,
+  ).run(
+    input.project_id,
+    operationId,
+    input.operation_kind,
+    input.idempotency_key,
+    intentHash,
+    now,
+    now,
+  );
+  return {
+    operation: rowToRecord(requireOperationRow(db, input.project_id, operationId)),
+    replay: false,
+  };
+}
+
 /**
  * 开始一个操作单元（§7.4：写入意图、作业和任务 revision 在同一业务事务内提交）。
- *
- * 流程（单事务内完成，写者串行化）：
- *   1. 项目归属检查（§8.1：不能只信任上下文有某个 project_id）；
- *   2. 按 (project_id, idempotency_key) 查既有操作：
- *      - intent_hash 且 operation_kind 均相同 → 返回既有记录 + replay:true。§8.1：
- *        已有幂等结果在核验当前访问权限后返回；访问权限（grants/policy_epoch）核验
- *        由调用方在调用前完成，本函数只做语义比对，也不在重放路径上再校验
- *        expected_control_revision（不能因 revision 已变化拒绝合法重试）。
- *      - 否则 → IDEMPOTENCY_CONFLICT（A23：返回原操作线索；不执行新语义）。
- *   3. 新建路径：expected_control_revision 与 task.control_revision 比对（不匹配或
- *      task 不存在 → REVISION_CONFLICT）；插入 status='accepted'、lease_generation=0、
- *      attempt=0 的操作行（operation_id 宿主生成）。
- *
  * 语义 hash 在进入事务前计算：intent 含不可确定性序列化的值时先失败，不占用写锁。
  */
 export async function beginOperation(
@@ -278,93 +414,7 @@ export async function beginOperation(
     );
   }
   const intentHash = computeIntentHash(input.intent, input.extra_noise_keys ?? []);
-
-  return withTransaction(db, () => {
-    // 1. 项目归属检查（外键也会拒绝，但显式检查给出稳定错误码与 reason）。
-    const project = db
-      .prepare(`SELECT project_id FROM project WHERE project_id = ?`)
-      .get(input.project_id) as { project_id: string } | undefined;
-    if (!project) {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `project 不存在：project_id=${input.project_id}`, {
-        details: { reason: 'project_not_found', project_id: input.project_id },
-      });
-    }
-
-    // 2. 幂等比对（§7.4/§8.1：数据库只保证键唯一，语义比较由服务按 intent_hash 执行）。
-    const existing = db
-      .prepare(
-        `SELECT ${OPERATION_COLUMNS} FROM operation WHERE project_id = ? AND idempotency_key = ?`,
-      )
-      .get(input.project_id, input.idempotency_key) as OperationRow | undefined;
-    if (existing) {
-      if (existing.intent_hash === intentHash && existing.operation_kind === input.operation_kind) {
-        // 同键同语义：返回既有 operation_id（replay）。权限核验由调用方负责（见函数头注释）。
-        return { operation: rowToRecord(existing), replay: true };
-      }
-      // A23：相同幂等键但不同语义 → IDEMPOTENCY_CONFLICT，返回原操作线索，不执行新语义。
-      throw new ResearchCoreError(IDEMPOTENCY_CONFLICT, '相同幂等键对应不同语义请求，不执行新语义', {
-        details: {
-          reason: existing.intent_hash === intentHash ? 'operation_kind_mismatch' : 'intent_hash_mismatch',
-          original_operation_id: existing.operation_id,
-          original_operation_kind: existing.operation_kind,
-          original_intent_hash: existing.intent_hash,
-          original_status: existing.status,
-          provided_operation_kind: input.operation_kind,
-        },
-      });
-    }
-
-    // 3a. expected_control_revision → task.control_revision（§8.1）。
-    //     列名以 src/schema.ts 的 task 表 DDL 为准（control_revision）。
-    if (input.expected_control_revision !== undefined) {
-      const { task_id, revision } = input.expected_control_revision;
-      const taskRow = db
-        .prepare(`SELECT control_revision FROM task WHERE project_id = ? AND task_id = ?`)
-        .get(input.project_id, task_id) as { control_revision: number | bigint } | undefined;
-      if (!taskRow) {
-        throw new ResearchCoreError(
-          REVISION_CONFLICT,
-          `expected_control_revision 引用的 task 不存在：task_id=${task_id}`,
-          {
-            details: { reason: 'task_not_found', project_id: input.project_id, task_id },
-          },
-        );
-      }
-      const currentControlRevision = Number(taskRow.control_revision);
-      if (currentControlRevision !== revision) {
-        throw new ResearchCoreError(REVISION_CONFLICT, 'expected_control_revision 与当前 task.control_revision 不一致', {
-          details: {
-            reason: 'control_revision_mismatch',
-            task_id,
-            expected_revision: revision,
-            current_control_revision: currentControlRevision,
-          },
-        });
-      }
-    }
-
-    // 3b. 插入 accepted 操作行；operation_id 宿主生成，不受调用方指定（字典 §6.1）。
-    const operationId = `op_${randomUUID()}`;
-    const now = nowIso();
-    db.prepare(
-      `INSERT INTO operation (project_id, operation_id, operation_kind, idempotency_key,
-                              intent_hash, status, lease_generation, attempt, receipt,
-                              created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'accepted', 0, 0, NULL, ?, ?)`,
-    ).run(
-      input.project_id,
-      operationId,
-      input.operation_kind,
-      input.idempotency_key,
-      intentHash,
-      now,
-      now,
-    );
-    return {
-      operation: rowToRecord(requireOperationRow(db, input.project_id, operationId)),
-      replay: false,
-    };
-  });
+  return withTransaction(db, () => beginOperationInTx(db, input, intentHash));
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +436,33 @@ export interface ClaimLeaseResult {
   attempt: number;
 }
 
+/** 事务内版本 claimLease（调用方须已处于写事务内）。 */
+export function claimLeaseInTx(db: DatabaseSync, input: ClaimLeaseInput): ClaimLeaseResult {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (status !== 'accepted' && status !== 'running' && status !== 'failed') {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可领取租约`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        claimable_statuses: ['accepted', 'running', 'failed'],
+      },
+    });
+  }
+  const attempt = Number(row.attempt) + 1;
+  db.prepare(
+    `UPDATE operation SET attempt = ?, updated_at = ? WHERE project_id = ? AND operation_id = ?`,
+  ).run(attempt, nowIso(), input.project_id, row.operation_id);
+  return {
+    operation_id: row.operation_id,
+    lease_generation: Number(row.lease_generation),
+    attempt,
+  };
+}
+
 /**
  * 工作进程领取租约：attempt+1，generation 不变，返回当前 generation 供其保存。
  *
@@ -397,29 +474,7 @@ export interface ClaimLeaseResult {
 export async function claimLease(db: DatabaseSync, input: ClaimLeaseInput): Promise<ClaimLeaseResult> {
   assertNonEmpty(input.project_id, 'project_id');
   assertNonEmpty(input.operation_id, 'operation_id');
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const status = row.status as OperationStatus;
-    if (status !== 'accepted' && status !== 'running' && status !== 'failed') {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可领取租约`, {
-        details: {
-          reason: 'invalid_state',
-          operation_id: row.operation_id,
-          current_status: status,
-          claimable_statuses: ['accepted', 'running', 'failed'],
-        },
-      });
-    }
-    const attempt = Number(row.attempt) + 1;
-    db.prepare(
-      `UPDATE operation SET attempt = ?, updated_at = ? WHERE project_id = ? AND operation_id = ?`,
-    ).run(attempt, nowIso(), input.project_id, row.operation_id);
-    return {
-      operation_id: row.operation_id,
-      lease_generation: Number(row.lease_generation),
-      attempt,
-    };
-  });
+  return withTransaction(db, () => claimLeaseInTx(db, input));
 }
 
 /** submitResult 的输入。 */
@@ -434,20 +489,62 @@ export interface SubmitResultInput {
   receipt?: Record<string, unknown>;
 }
 
+/** 事务内版本 submitResult（调用方须已处于写事务内）。 */
+export function submitResultInTx(
+  db: DatabaseSync,
+  input: SubmitResultInput,
+  precomputedReceiptJson?: string | null,
+): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  assertNonNegativeInteger(input.lease_generation, 'lease_generation');
+  if (input.outcome !== 'succeeded' && input.outcome !== 'failed') {
+    throw new Error(`outcome 必须是 'succeeded' 或 'failed'，收到 ${String(input.outcome)}`);
+  }
+  const receiptJson =
+    precomputedReceiptJson !== undefined
+      ? precomputedReceiptJson
+      : input.receipt === undefined
+        ? null
+        : canonicalJsonStringify(assertPlainObject(input.receipt, 'receipt'));
+
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const currentGeneration = Number(row.lease_generation);
+  if (input.lease_generation !== currentGeneration) {
+    // A22：迟到回执拒绝（§7.4：进程暂停后恢复也不能提交过期结果）。
+    throw new ResearchCoreError(REVISION_CONFLICT, '回执携带的 lease_generation 与当前作业租约不一致，拒绝提交（迟到回执）', {
+      details: {
+        reason: 'lease_generation_mismatch',
+        operation_id: row.operation_id,
+        current_lease_generation: currentGeneration,
+        provided_lease_generation: input.lease_generation,
+        current_status: row.status,
+      },
+    });
+  }
+  const status = row.status as OperationStatus;
+  if (status !== 'accepted' && status !== 'running') {
+    // reconciling / cancelled / 终态：N02 §6.4 冻结口径。
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可经 submitResult 提交结果`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        submittable_statuses: ['accepted', 'running'],
+      },
+    });
+  }
+  const now = nowIso();
+  db.prepare(
+    `UPDATE operation SET status = ?, receipt = ?, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  ).run(input.outcome, receiptJson, now, input.project_id, row.operation_id);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
+}
+
 /**
  * 提交作业结果（§7.4：提交必须匹配当前作业租约 generation）。
- *
- * 拒绝路径（同一事务内先校验后写入，无 TOCTOU）：
- *   - generation 与当前不一致 → REVISION_CONFLICT（reason='lease_generation_mismatch'）。
- *     这是迟到回执拒绝（A22）：取消或输入变化已使旧租约失效；进程暂停后恢复的工作
- *     进程也不能提交过期结果（§7.4）。待契约确认：迟到回执错误码归属（当前按
- *     REVISION_CONFLICT 归类，理由见文件头）。
- *   - 状态必须是 accepted / running 才可提交终态。reconciling 不经 submitResult 出口
- *     （resolveReconciliation 是唯一出路，A24 禁止盲目重放；待契约确认，见文件头）；
- *     cancelled 在取消时 generation 已递增，正常情况下上方 generation 校验即失配，
- *     此处的状态门是防御性再检查；终态重复回执不覆盖已有 receipt（保守拒绝，待契约确认）。
- *
- * receipt 以确定性 JSON（canonicalJsonStringify）登记：不支持序列化的值在写入前拒绝。
+ * receipt 以确定性 JSON（canonicalJsonStringify）在事务外序列化后再进写事务。
  */
 export async function submitResult(db: DatabaseSync, input: SubmitResultInput): Promise<OperationRecord> {
   assertNonEmpty(input.project_id, 'project_id');
@@ -459,52 +556,46 @@ export async function submitResult(db: DatabaseSync, input: SubmitResultInput): 
   const receiptJson =
     input.receipt === undefined ? null : canonicalJsonStringify(assertPlainObject(input.receipt, 'receipt'));
 
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const currentGeneration = Number(row.lease_generation);
-    if (input.lease_generation !== currentGeneration) {
-      // A22：迟到回执拒绝（§7.4：进程暂停后恢复也不能提交过期结果）。
-      throw new ResearchCoreError(REVISION_CONFLICT, '回执携带的 lease_generation 与当前作业租约不一致，拒绝提交（迟到回执）', {
-        details: {
-          reason: 'lease_generation_mismatch',
-          operation_id: row.operation_id,
-          current_lease_generation: currentGeneration,
-          provided_lease_generation: input.lease_generation,
-          current_status: row.status,
-        },
-      });
-    }
-    const status = row.status as OperationStatus;
-    if (status !== 'accepted' && status !== 'running') {
-      // reconciling / cancelled / 终态：见函数头注释的状态门口径。
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可经 submitResult 提交结果`, {
-        details: {
-          reason: 'invalid_state',
-          operation_id: row.operation_id,
-          current_status: status,
-          submittable_statuses: ['accepted', 'running'],
-        },
-      });
-    }
-    const now = nowIso();
-    db.prepare(
-      `UPDATE operation SET status = ?, receipt = ?, updated_at = ?
-        WHERE project_id = ? AND operation_id = ?`,
-    ).run(input.outcome, receiptJson, now, input.project_id, row.operation_id);
-    return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
-  });
+  return withTransaction(db, () => submitResultInTx(db, input, receiptJson));
 }
 
 // ---------------------------------------------------------------------------
 // 状态推进：running / reconciling（§8.3 RESULT_UNKNOWN、A24）
 // ---------------------------------------------------------------------------
 
-/** markRunning / markReconciling 共用的输入。note 仅做类型检查，不持久化（待契约确认）。 */
+/** markRunning / markReconciling 共用的输入。v2 环境下若当前尝试行存在则 note 落盘至 operation_attempt.note。 */
 export interface MarkStatusInput {
   project_id: string;
   operation_id: string;
-  /** 诊断备注；operation 表无备注列，当前不落库（待契约确认落点）。 */
+  /** 诊断备注（不得含凭据、本地路径或无权正文）；v2 下落盘至 operation_attempt.note。 */
   note?: string;
+}
+
+/** 事务内版本 markRunning（调用方须已处于写事务内）。 */
+export function markRunningInTx(db: DatabaseSync, input: MarkStatusInput): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  if (input.note !== undefined) {
+    assertNonEmpty(input.note, 'note');
+  }
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (status !== 'accepted' && status !== 'failed' && status !== 'running') {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可标记为 running`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        allowed_source_statuses: ['accepted', 'failed', 'running'],
+      },
+    });
+  }
+  const now = nowIso();
+  db.prepare(
+    `UPDATE operation SET status = 'running', updated_at = ? WHERE project_id = ? AND operation_id = ?`,
+  ).run(now, input.project_id, row.operation_id);
+  persistAttemptNoteIfPresent(db, input.project_id, row.operation_id, Number(row.attempt), input.note, now);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
 }
 
 /**
@@ -517,24 +608,34 @@ export async function markRunning(db: DatabaseSync, input: MarkStatusInput): Pro
   if (input.note !== undefined) {
     assertNonEmpty(input.note, 'note');
   }
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const status = row.status as OperationStatus;
-    if (status !== 'accepted' && status !== 'failed' && status !== 'running') {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可标记为 running`, {
-        details: {
-          reason: 'invalid_state',
-          operation_id: row.operation_id,
-          current_status: status,
-          allowed_source_statuses: ['accepted', 'failed', 'running'],
-        },
-      });
-    }
-    db.prepare(
-      `UPDATE operation SET status = 'running', updated_at = ? WHERE project_id = ? AND operation_id = ?`,
-    ).run(nowIso(), input.project_id, row.operation_id);
-    return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
-  });
+  return withTransaction(db, () => markRunningInTx(db, input));
+}
+
+/** 事务内版本 markReconciling（调用方须已处于写事务内）。 */
+export function markReconcilingInTx(db: DatabaseSync, input: MarkStatusInput): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  if (input.note !== undefined) {
+    assertNonEmpty(input.note, 'note');
+  }
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (status !== 'running') {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可标记为 reconciling（仅 running 可迁入）`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        allowed_source_statuses: ['running'],
+      },
+    });
+  }
+  const now = nowIso();
+  db.prepare(
+    `UPDATE operation SET status = 'reconciling', updated_at = ? WHERE project_id = ? AND operation_id = ?`,
+  ).run(now, input.project_id, row.operation_id);
+  persistAttemptNoteIfPresent(db, input.project_id, row.operation_id, Number(row.attempt), input.note, now);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
 }
 
 /**
@@ -548,24 +649,39 @@ export async function markReconciling(db: DatabaseSync, input: MarkStatusInput):
   if (input.note !== undefined) {
     assertNonEmpty(input.note, 'note');
   }
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const status = row.status as OperationStatus;
-    if (status !== 'running') {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可标记为 reconciling（仅 running 可迁入）`, {
-        details: {
-          reason: 'invalid_state',
-          operation_id: row.operation_id,
-          current_status: status,
-          allowed_source_statuses: ['running'],
-        },
-      });
-    }
-    db.prepare(
-      `UPDATE operation SET status = 'reconciling', updated_at = ? WHERE project_id = ? AND operation_id = ?`,
-    ).run(nowIso(), input.project_id, row.operation_id);
-    return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
-  });
+  return withTransaction(db, () => markReconcilingInTx(db, input));
+}
+
+/**
+ * 恢复接管未派发/确定性中断操作（仅在确认原执行进程已退出后由恢复路径在事务内调用，N02 §3/§4）：
+ * 原子推进 lease_generation+1（废止任何旧执行者令牌）并将状态从 running 回置为 accepted，
+ * 以便后续以新代次重新领取。已进入 reconciling 或终态的操作一律拒绝。
+ */
+export function requeueInterruptedOperationInTx(
+  db: DatabaseSync,
+  input: { project_id: string; operation_id: string },
+): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (status !== 'running') {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不可作为中断作业重入队（仅 running 允许）`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        required_status: 'running',
+      },
+    });
+  }
+  const now = nowIso();
+  db.prepare(
+    `UPDATE operation
+        SET status = 'accepted', lease_generation = lease_generation + 1, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  ).run(now, input.project_id, row.operation_id);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
 }
 
 /** resolveReconciliation 的输入。 */
@@ -576,6 +692,43 @@ export interface ResolveReconciliationInput {
   outcome: 'succeeded' | 'failed' | 'cancelled';
   /** 核对得到的结果回执；省略时登记为空。 */
   receipt?: Record<string, unknown>;
+}
+
+/** 事务内版本 resolveReconciliation（调用方须已处于写事务内）。 */
+export function resolveReconciliationInTx(
+  db: DatabaseSync,
+  input: ResolveReconciliationInput,
+  precomputedReceiptJson?: string | null,
+): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  if (input.outcome !== 'succeeded' && input.outcome !== 'failed' && input.outcome !== 'cancelled') {
+    throw new Error(`outcome 必须是 'succeeded'、'failed' 或 'cancelled'，收到 ${String(input.outcome)}`);
+  }
+  const receiptJson =
+    precomputedReceiptJson !== undefined
+      ? precomputedReceiptJson
+      : input.receipt === undefined
+        ? null
+        : canonicalJsonStringify(assertPlainObject(input.receipt, 'receipt'));
+
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (status !== 'reconciling') {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不是 reconciling，不可执行核对结论登记`, {
+      details: {
+        reason: 'invalid_state',
+        operation_id: row.operation_id,
+        current_status: status,
+        required_status: 'reconciling',
+      },
+    });
+  }
+  db.prepare(
+    `UPDATE operation SET status = ?, receipt = ?, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  ).run(input.outcome, receiptJson, nowIso(), input.project_id, row.operation_id);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
 }
 
 /**
@@ -595,25 +748,7 @@ export async function resolveReconciliation(
   const receiptJson =
     input.receipt === undefined ? null : canonicalJsonStringify(assertPlainObject(input.receipt, 'receipt'));
 
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const status = row.status as OperationStatus;
-    if (status !== 'reconciling') {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 当前状态 ${status} 不是 reconciling，不可执行核对结论登记`, {
-        details: {
-          reason: 'invalid_state',
-          operation_id: row.operation_id,
-          current_status: status,
-          required_status: 'reconciling',
-        },
-      });
-    }
-    db.prepare(
-      `UPDATE operation SET status = ?, receipt = ?, updated_at = ?
-        WHERE project_id = ? AND operation_id = ?`,
-    ).run(input.outcome, receiptJson, nowIso(), input.project_id, row.operation_id);
-    return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
-  });
+  return withTransaction(db, () => resolveReconciliationInTx(db, input, receiptJson));
 }
 
 // ---------------------------------------------------------------------------
@@ -626,27 +761,31 @@ export interface CancelOperationInput {
   operation_id: string;
 }
 
+/** 事务内版本 cancelOperation（调用方须已处于写事务内）。 */
+export function cancelOperationInTx(db: DatabaseSync, input: CancelOperationInput): OperationRecord {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertNonEmpty(input.operation_id, 'operation_id');
+  const row = requireOperationRow(db, input.project_id, input.operation_id);
+  const status = row.status as OperationStatus;
+  if (isTerminalStatus(status)) {
+    return rowToRecord(row);
+  }
+  db.prepare(
+    `UPDATE operation SET status = 'cancelled', lease_generation = lease_generation + 1, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  ).run(nowIso(), input.project_id, row.operation_id);
+  return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
+}
+
 /**
  * 取消操作（§8.2 research.cancel 的操作账本侧）：非终态 → status='cancelled' 且
  * lease_generation+1（§8.1：取消时提升 generation，使迟到回执因失配被拒，A22）。
- * 已终态（含重复取消）幂等返回当前记录：不再递增 generation、不改动 receipt
- * （终态无在途回执可失效；待契约确认终态取消语义）。
+ * 已终态（含重复取消）幂等返回当前记录：不再递增 generation、不改动 receipt。
  */
 export async function cancelOperation(db: DatabaseSync, input: CancelOperationInput): Promise<OperationRecord> {
   assertNonEmpty(input.project_id, 'project_id');
   assertNonEmpty(input.operation_id, 'operation_id');
-  return withTransaction(db, () => {
-    const row = requireOperationRow(db, input.project_id, input.operation_id);
-    const status = row.status as OperationStatus;
-    if (isTerminalStatus(status)) {
-      return rowToRecord(row);
-    }
-    db.prepare(
-      `UPDATE operation SET status = 'cancelled', lease_generation = lease_generation + 1, updated_at = ?
-        WHERE project_id = ? AND operation_id = ?`,
-    ).run(nowIso(), input.project_id, row.operation_id);
-    return rowToRecord(requireOperationRow(db, input.project_id, input.operation_id));
-  });
+  return withTransaction(db, () => cancelOperationInTx(db, input));
 }
 
 /** bumpGeneration 的输入：operation_id 与 idempotency_key 必须恰好提供其一。 */
@@ -663,12 +802,51 @@ export interface BumpGenerationResult {
   lease_generation: number;
 }
 
+/** 事务内版本 bumpGeneration（调用方须已处于写事务内）。 */
+export function bumpGenerationInTx(db: DatabaseSync, input: BumpGenerationInput): BumpGenerationResult {
+  assertNonEmpty(input.project_id, 'project_id');
+  const { operation_id: operationId, idempotency_key: idempotencyKey } = input;
+  if ((operationId === undefined) === (idempotencyKey === undefined)) {
+    throw new Error('bumpGeneration 必须恰好提供 operation_id 或 idempotency_key 之一');
+  }
+
+  let row: OperationRow | undefined;
+  let lookup: string;
+  if (operationId !== undefined) {
+    assertNonEmpty(operationId, 'operation_id');
+    lookup = `operation_id=${operationId}`;
+    row = loadOperationRow(db, input.project_id, operationId);
+  } else if (idempotencyKey !== undefined) {
+    assertNonEmpty(idempotencyKey, 'idempotency_key');
+    lookup = `idempotency_key=${idempotencyKey}`;
+    row = db
+      .prepare(`SELECT ${OPERATION_COLUMNS} FROM operation WHERE project_id = ? AND idempotency_key = ?`)
+      .get(input.project_id, idempotencyKey) as OperationRow | undefined;
+  } else {
+    throw new Error('bumpGeneration 必须恰好提供 operation_id 或 idempotency_key 之一');
+  }
+  if (!row) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 不存在：${lookup}`, {
+      details: { reason: 'operation_not_found', project_id: input.project_id, lookup },
+    });
+  }
+  if (isTerminalStatus(row.status as OperationStatus)) {
+    return { operation_id: row.operation_id, lease_generation: Number(row.lease_generation) };
+  }
+  db.prepare(
+    `UPDATE operation SET lease_generation = lease_generation + 1, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  ).run(nowIso(), input.project_id, row.operation_id);
+  const updated = requireOperationRow(db, input.project_id, row.operation_id);
+  return { operation_id: updated.operation_id, lease_generation: Number(updated.lease_generation) };
+}
+
 /**
  * 提升作业租约 generation（§8.1：用户修改资料范围、授权撤回时提升受影响作业
  * generation，使在途回执失效；与取消同为 generation 递增触发器）。
  *
  * 定位方式：operation_id 或 idempotency_key（项目内）恰好其一。终态操作不提升
- * （无在途回执可失效，幂等返回当前值；待契约确认终态语义）。非终态 → generation+1。
+ * （无在途回执可失效，幂等返回当前值）。非终态 → generation+1。
  */
 export async function bumpGeneration(
   db: DatabaseSync,
@@ -680,39 +858,7 @@ export async function bumpGeneration(
     throw new Error('bumpGeneration 必须恰好提供 operation_id 或 idempotency_key 之一');
   }
 
-  return withTransaction(db, () => {
-    let row: OperationRow | undefined;
-    let lookup: string;
-    if (operationId !== undefined) {
-      assertNonEmpty(operationId, 'operation_id');
-      lookup = `operation_id=${operationId}`;
-      row = loadOperationRow(db, input.project_id, operationId);
-    } else if (idempotencyKey !== undefined) {
-      assertNonEmpty(idempotencyKey, 'idempotency_key');
-      lookup = `idempotency_key=${idempotencyKey}`;
-      row = db
-        .prepare(`SELECT ${OPERATION_COLUMNS} FROM operation WHERE project_id = ? AND idempotency_key = ?`)
-        .get(input.project_id, idempotencyKey) as OperationRow | undefined;
-    } else {
-      // 不可达（上方 xor 检查已保证其一存在）；为确定赋值分析补全分支。
-      throw new Error('bumpGeneration 必须恰好提供 operation_id 或 idempotency_key 之一');
-    }
-    if (!row) {
-      throw new ResearchCoreError(VALIDATION_BLOCKED, `operation 不存在：${lookup}`, {
-        details: { reason: 'operation_not_found', project_id: input.project_id, lookup },
-      });
-    }
-    if (isTerminalStatus(row.status as OperationStatus)) {
-      // 终态不提升：无在途回执可失效（待契约确认；保守幂等）。
-      return { operation_id: row.operation_id, lease_generation: Number(row.lease_generation) };
-    }
-    db.prepare(
-      `UPDATE operation SET lease_generation = lease_generation + 1, updated_at = ?
-        WHERE project_id = ? AND operation_id = ?`,
-    ).run(nowIso(), input.project_id, row.operation_id);
-    const updated = requireOperationRow(db, input.project_id, row.operation_id);
-    return { operation_id: updated.operation_id, lease_generation: Number(updated.lease_generation) };
-  });
+  return withTransaction(db, () => bumpGenerationInTx(db, input));
 }
 
 // ---------------------------------------------------------------------------
@@ -739,14 +885,44 @@ export function inspectOperation(db: DatabaseSync, input: InspectOperationInput)
 /** purgeExpiredIdempotencyKeys 的输入。 */
 export interface PurgeExpiredIdempotencyKeysInput {
   project_id: string;
-  /** 截止时间（ISO-8601）：删除 updated_at 严格早于该时刻的终态操作。 */
+  /** 截止时间（ISO-8601）：删除 updated_at 严格早于该时刻且无 v2 引用存续的终态操作。 */
   before: string;
 }
 
 /**
- * 清理过期幂等键（§7.4：幂等键保留期至少覆盖任务及可重试窗口；具体窗口由调用方
- * 按任务与可重试窗口决定，本函数只按给定截止时间执行）。以 updated_at（到达当前
- * 状态的时点）为基准，比 created_at 保守：晚完成的操作不会被早截止时间误删。
+ * 事务内版本 purgeExpiredIdempotencyKeys（调用方须已处于写事务内）。
+ * N02 §6.4：自动检测 v2 引用表（task_operation / operation_attempt / task_checkpoint /
+ * delivery_receipt），附加 NOT EXISTS 保护仍被引用的 operation 行不被删除，同时对 v1 库保持兼容。
+ */
+export function purgeExpiredIdempotencyKeysInTx(
+  db: DatabaseSync,
+  input: PurgeExpiredIdempotencyKeysInput,
+): number {
+  assertNonEmpty(input.project_id, 'project_id');
+  assertIso8601Timestamp(input.before, 'before');
+
+  const notExistsClauses: string[] = [];
+  for (const table of V2_OPERATION_REFERENCING_TABLES) {
+    if (tableExists(db, table)) {
+      notExistsClauses.push(
+        `AND NOT EXISTS (SELECT 1 FROM ${table} ref WHERE ref.project_id = operation.project_id AND ref.operation_id = operation.operation_id)`,
+      );
+    }
+  }
+
+  const sql = `DELETE FROM operation
+    WHERE project_id = ?
+      AND status IN ('succeeded', 'failed', 'cancelled')
+      AND updated_at < ?
+      ${notExistsClauses.join('\n      ')}`;
+
+  const result = db.prepare(sql).run(input.project_id, input.before);
+  return Number(result.changes);
+}
+
+/**
+ * 清理过期幂等键（§7.4：幂等键保留期至少覆盖任务及可重试窗口；N02 §6.4：排除仍被
+ * task_operation / operation_attempt / task_checkpoint / delivery_receipt 引用的记录）。
  * 只删终态（succeeded / failed / cancelled）；accepted / running / reconciling 一律
  * 保留，无论多旧。返回删除行数。
  */
@@ -756,15 +932,5 @@ export async function purgeExpiredIdempotencyKeys(
 ): Promise<number> {
   assertNonEmpty(input.project_id, 'project_id');
   assertIso8601Timestamp(input.before, 'before');
-  return withTransaction(db, () => {
-    const result = db
-      .prepare(
-        `DELETE FROM operation
-          WHERE project_id = ?
-            AND status IN ('succeeded', 'failed', 'cancelled')
-            AND updated_at < ?`,
-      )
-      .run(input.project_id, input.before);
-    return Number(result.changes);
-  });
+  return withTransaction(db, () => purgeExpiredIdempotencyKeysInTx(db, input));
 }
