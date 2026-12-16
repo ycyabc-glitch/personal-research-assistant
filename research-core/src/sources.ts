@@ -227,27 +227,10 @@ function validateBlocks(blocks: IngestBlockInput[]): void {
 }
 
 /**
- * 摄入一份资料（获取回执 + 内容对象 + 版本 + 解析修订 + 块），对应 §8.2 source.ingest。
- *
- * 流程（§7.4：写入意图在同一业务事务内提交；文件先写临时对象并校验，再登记可见状态）：
- *   1. 质量门槛：quality < min_quality（默认 0.5）时抛 PARSE_QUALITY_LOW（§8.3：
- *      换解析方式或标注缺口）——在任何写入之前整体拒绝，不产生半登记状态；
- *   2. putContentObject：原始字节落盘并登记内容对象（项目内按 hash 去重）；
- *   3. 单个短事务内：按 (project_id, canonical_uri) 找/建 Source；总是新建
- *      Acquisition 回执（A01/D02）；按 (source_id, object_id) 找/建 SourceVersion
- *      （A01 复用 / A02 新版本）；按 (source_version_id, parser_build,
- *      normalizer_version, config_hash) 找/建 ParseRevision（A03）；新解析修订时
- *      插入 DocumentBlock（block_id 宿主生成、text_sha256=sha256Hex(text) 服务计算），
- *      旧解析修订复用既有块。
- *
- * 失败时主事务整体回滚；已登记的内容对象（visible）与源可能保留——内容对象目录按
- * hash 去重，后续重试自动复用，不产生重复对象。
+ * 校验 ingestSource / N04 source.ingest T2 所需的输入完整性与质量门槛（PARSE_QUALITY_LOW）。
+ * 纯校验，不执行落盘或写库；返回规范化后的 minQuality。
  */
-export async function ingestSource(
-  db: DatabaseSync,
-  objectsRoot: string,
-  input: IngestSourceInput,
-): Promise<IngestSourceResult> {
+export function validateIngestSourceInput(input: IngestSourceInput): number {
   assertNonEmpty(input.project_id, 'project_id');
   assertNonEmpty(input.canonical_uri, 'canonical_uri');
   assertNonEmpty(input.media_type, 'media_type');
@@ -262,13 +245,173 @@ export async function ingestSource(
     throw new Error('min_quality 必须是有限数字');
   }
   validateBlocks(input.blocks);
-
-  // -- 1. 质量门槛（写入之前整体拒绝；§8.3：换解析方式或标注缺口）----------
   if (input.quality < minQuality) {
     throw new ResearchCoreError(PARSE_QUALITY_LOW, '关键内容解析质量不足', {
       details: { quality: input.quality, min_quality: minQuality },
     });
   }
+  return minQuality;
+}
+
+/**
+ * 事务内登记已落盘的内容对象及其来源、获取回执、版本、解析修订与文档块（N04 T2 组合原语）。
+ * 调用方必须已在事务外通过质量检查与 putContentObject 落盘，且当前已处于 BEGIN IMMEDIATE 短事务内。
+ */
+export function registerIngestedSourceInTx(
+  db: DatabaseSync,
+  input: IngestSourceInput,
+  put: PutContentObjectResult,
+): IngestSourceResult {
+  ensureProject(db, input.project_id);
+
+  // Source：URI 是身份线索（§3.1）；同项目同规范 URI 只有一个 Source。
+  const existingSource = db
+    .prepare(`SELECT source_id FROM source WHERE project_id = ? AND canonical_uri = ?`)
+    .get(input.project_id, input.canonical_uri) as { source_id: string } | undefined;
+  let sourceId: string;
+  const sourceReused = existingSource !== undefined;
+  if (existingSource) {
+    sourceId = existingSource.source_id;
+  } else {
+    sourceId = generateId('src');
+    db.prepare(
+      `INSERT INTO source (project_id, source_id, origin_type, canonical_uri, publisher, upstream_source_id)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.project_id,
+      sourceId,
+      input.origin_type ?? 'import',
+      input.canonical_uri,
+      input.publisher ?? null,
+      input.upstream_source_id ?? null,
+    );
+  }
+
+  // SourceVersion：同来源同内容对象复用版本（§3.1）。
+  const existingVersion = db
+    .prepare(`SELECT source_version_id FROM source_version WHERE project_id = ? AND source_id = ? AND object_id = ?`)
+    .get(input.project_id, sourceId, put.object_id) as { source_version_id: string } | undefined;
+  let sourceVersionId: string;
+  const versionReused = existingVersion !== undefined;
+  if (existingVersion) {
+    sourceVersionId = existingVersion.source_version_id;
+  } else {
+    sourceVersionId = generateId('sv');
+    const versionCount = db
+      .prepare(`SELECT COUNT(*) AS n FROM source_version WHERE project_id = ? AND source_id = ?`)
+      .get(input.project_id, sourceId) as { n: number | bigint };
+    const versionLabel = input.version_label ?? `v${Number(versionCount.n) + 1}`;
+    db.prepare(
+      `INSERT INTO source_version (project_id, source_version_id, source_id, object_id, version_label, first_observed_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(input.project_id, sourceVersionId, sourceId, put.object_id, versionLabel, nowIso());
+  }
+
+  // Acquisition：每次实际获取保留独立回执（D02、A01）——总是新建。
+  const acquisitionId = generateId('acq');
+  db.prepare(
+    `INSERT INTO acquisition (project_id, acquisition_id, source_id, source_version_id,
+                              observed_at, effective_uri, response_metadata)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.project_id,
+    acquisitionId,
+    sourceId,
+    sourceVersionId,
+    input.observed_at ?? nowIso(),
+    input.effective_uri ?? input.canonical_uri,
+    input.response_metadata == null ? null : JSON.stringify(input.response_metadata),
+  );
+
+  // ParseRevision：同版本同解析配置复用；不同解析器产生独立修订（A03）。
+  const existingParse = db
+    .prepare(
+      `SELECT parse_revision_id FROM parse_revision
+        WHERE project_id = ? AND source_version_id = ?
+          AND parser_build = ? AND normalizer_version = ? AND config_hash = ?`,
+    )
+    .get(input.project_id, sourceVersionId, input.parser_build, input.normalizer_version, input.config_hash) as
+    | { parse_revision_id: string }
+    | undefined;
+  let parseRevisionId: string;
+  let blockIds: string[];
+  const parseReused = existingParse !== undefined;
+  if (existingParse) {
+    // 复用既有解析修订与既有块（不重复插块）。
+    parseRevisionId = existingParse.parse_revision_id;
+    const rows = db
+      .prepare(`SELECT block_id FROM document_block WHERE project_id = ? AND parse_revision_id = ? ORDER BY ordinal`)
+      .all(input.project_id, parseRevisionId) as unknown as { block_id: string }[];
+    blockIds = rows.map((r) => r.block_id);
+  } else {
+    parseRevisionId = generateId('parse');
+    db.prepare(
+      `INSERT INTO parse_revision (project_id, parse_revision_id, source_version_id,
+                                   parser_build, normalizer_version, config_hash, quality)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      input.project_id,
+      parseRevisionId,
+      sourceVersionId,
+      input.parser_build,
+      input.normalizer_version,
+      input.config_hash,
+      input.quality,
+    );
+    // DocumentBlock：block_id 宿主生成；text_sha256 服务计算，不接受调用方给定值（§4.1 同口径）。
+    const insertBlock = db.prepare(
+      `INSERT INTO document_block (project_id, block_id, parse_revision_id, ordinal,
+                                   block_type, text, text_sha256, locator, source_map)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const ordered = [...input.blocks].sort((a, b) => a.ordinal - b.ordinal);
+    blockIds = [];
+    for (const block of ordered) {
+      const blockId = generateId('block');
+      insertBlock.run(
+        input.project_id,
+        blockId,
+        parseRevisionId,
+        block.ordinal,
+        block.block_type,
+        block.text,
+        sha256Hex(block.text),
+        JSON.stringify(block.locator),
+        block.source_map === undefined || block.source_map === null
+          ? null
+          : JSON.stringify(block.source_map),
+      );
+      blockIds.push(blockId);
+    }
+  }
+
+  return {
+    source_id: sourceId,
+    acquisition_id: acquisitionId,
+    source_version_id: sourceVersionId,
+    parse_revision_id: parseRevisionId,
+    object_id: put.object_id,
+    block_ids: blockIds,
+    quality: input.quality,
+    reused: {
+      content_object: put.reused,
+      source: sourceReused,
+      source_version: versionReused,
+      parse_revision: parseReused,
+    },
+  };
+}
+
+/**
+ * 摄入一份资料（获取回执 + 内容对象 + 版本 + 解析修订 + 块），对应 §8.2 source.ingest。
+ */
+export async function ingestSource(
+  db: DatabaseSync,
+  objectsRoot: string,
+  input: IngestSourceInput,
+): Promise<IngestSourceResult> {
+  // -- 1. 校验输入与质量门槛（写入之前整体拒绝；§8.3：换解析方式或标注缺口）--
+  validateIngestSourceInput(input);
 
   // -- 2. 内容对象（文件落盘与登记不在主事务内，见 content.ts）------------
   const put: PutContentObjectResult = await putContentObject(
@@ -280,144 +423,5 @@ export async function ingestSource(
   );
 
   // -- 3. 主业务事务：来源 / 回执 / 版本 / 解析修订 / 块 -------------------
-  return withTransaction(db, () => {
-    ensureProject(db, input.project_id);
-
-    // Source：URI 是身份线索（§3.1）；同项目同规范 URI 只有一个 Source。
-    const existingSource = db
-      .prepare(`SELECT source_id FROM source WHERE project_id = ? AND canonical_uri = ?`)
-      .get(input.project_id, input.canonical_uri) as { source_id: string } | undefined;
-    let sourceId: string;
-    const sourceReused = existingSource !== undefined;
-    if (existingSource) {
-      sourceId = existingSource.source_id;
-    } else {
-      sourceId = generateId('src');
-      db.prepare(
-        `INSERT INTO source (project_id, source_id, origin_type, canonical_uri, publisher, upstream_source_id)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(
-        input.project_id,
-        sourceId,
-        input.origin_type ?? 'import',
-        input.canonical_uri,
-        input.publisher ?? null,
-        input.upstream_source_id ?? null,
-      );
-    }
-
-    // SourceVersion：同来源同内容对象复用版本（§3.1）。
-    const existingVersion = db
-      .prepare(`SELECT source_version_id FROM source_version WHERE project_id = ? AND source_id = ? AND object_id = ?`)
-      .get(input.project_id, sourceId, put.object_id) as { source_version_id: string } | undefined;
-    let sourceVersionId: string;
-    const versionReused = existingVersion !== undefined;
-    if (existingVersion) {
-      sourceVersionId = existingVersion.source_version_id;
-    } else {
-      sourceVersionId = generateId('sv');
-      const versionCount = db
-        .prepare(`SELECT COUNT(*) AS n FROM source_version WHERE project_id = ? AND source_id = ?`)
-        .get(input.project_id, sourceId) as { n: number | bigint };
-      const versionLabel = input.version_label ?? `v${Number(versionCount.n) + 1}`;
-      db.prepare(
-        `INSERT INTO source_version (project_id, source_version_id, source_id, object_id, version_label, first_observed_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(input.project_id, sourceVersionId, sourceId, put.object_id, versionLabel, nowIso());
-    }
-
-    // Acquisition：每次实际获取保留独立回执（D02、A01）——总是新建。
-    const acquisitionId = generateId('acq');
-    db.prepare(
-      `INSERT INTO acquisition (project_id, acquisition_id, source_id, source_version_id,
-                                observed_at, effective_uri, response_metadata)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      input.project_id,
-      acquisitionId,
-      sourceId,
-      sourceVersionId,
-      input.observed_at ?? nowIso(),
-      input.effective_uri ?? input.canonical_uri,
-      input.response_metadata == null ? null : JSON.stringify(input.response_metadata),
-    );
-
-    // ParseRevision：同版本同解析配置复用；不同解析器产生独立修订（A03）。
-    const existingParse = db
-      .prepare(
-        `SELECT parse_revision_id FROM parse_revision
-          WHERE project_id = ? AND source_version_id = ?
-            AND parser_build = ? AND normalizer_version = ? AND config_hash = ?`,
-      )
-      .get(input.project_id, sourceVersionId, input.parser_build, input.normalizer_version, input.config_hash) as
-      | { parse_revision_id: string }
-      | undefined;
-    let parseRevisionId: string;
-    let blockIds: string[];
-    const parseReused = existingParse !== undefined;
-    if (existingParse) {
-      // 复用既有解析修订与既有块（不重复插块）。
-      parseRevisionId = existingParse.parse_revision_id;
-      const rows = db
-        .prepare(`SELECT block_id FROM document_block WHERE project_id = ? AND parse_revision_id = ? ORDER BY ordinal`)
-        .all(input.project_id, parseRevisionId) as unknown as { block_id: string }[];
-      blockIds = rows.map((r) => r.block_id);
-    } else {
-      parseRevisionId = generateId('parse');
-      db.prepare(
-        `INSERT INTO parse_revision (project_id, parse_revision_id, source_version_id,
-                                     parser_build, normalizer_version, config_hash, quality)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        input.project_id,
-        parseRevisionId,
-        sourceVersionId,
-        input.parser_build,
-        input.normalizer_version,
-        input.config_hash,
-        input.quality,
-      );
-      // DocumentBlock：block_id 宿主生成；text_sha256 服务计算，不接受调用方给定值（§4.1 同口径）。
-      const insertBlock = db.prepare(
-        `INSERT INTO document_block (project_id, block_id, parse_revision_id, ordinal,
-                                     block_type, text, text_sha256, locator, source_map)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      const ordered = [...input.blocks].sort((a, b) => a.ordinal - b.ordinal);
-      blockIds = [];
-      for (const block of ordered) {
-        const blockId = generateId('block');
-        insertBlock.run(
-          input.project_id,
-          blockId,
-          parseRevisionId,
-          block.ordinal,
-          block.block_type,
-          block.text,
-          sha256Hex(block.text),
-          JSON.stringify(block.locator),
-          block.source_map === undefined || block.source_map === null
-            ? null
-            : JSON.stringify(block.source_map),
-        );
-        blockIds.push(blockId);
-      }
-    }
-
-    return {
-      source_id: sourceId,
-      acquisition_id: acquisitionId,
-      source_version_id: sourceVersionId,
-      parse_revision_id: parseRevisionId,
-      object_id: put.object_id,
-      block_ids: blockIds,
-      quality: input.quality,
-      reused: {
-        content_object: put.reused,
-        source: sourceReused,
-        source_version: versionReused,
-        parse_revision: parseReused,
-      },
-    };
-  });
+  return withTransaction(db, () => registerIngestedSourceInTx(db, input, put));
 }

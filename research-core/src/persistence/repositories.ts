@@ -4,7 +4,8 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 
-import { canonicalJsonStringify, sortIds } from '../canonical.ts';
+import { canonicalJsonStringify, sortIds, stableHash } from '../canonical.ts';
+import { ResearchCoreError, VALIDATION_BLOCKED } from '../errors.ts';
 import type { SourceVersionFreshnessInfo } from '../evidence.ts';
 import type {
   ParseRevisionRecord,
@@ -18,6 +19,7 @@ import type {
   ClaimScope,
   EvidenceAnchor,
   EvidenceLinkRevision,
+  OperationStatus,
   QualityFlag,
   ResearchSnapshot,
   ReviewRecord,
@@ -1366,4 +1368,574 @@ export function updateResearchSnapshotRevoked(
         SET state = 'revoked', revoked_reason = ?
       WHERE project_id = ? AND snapshot_id = ?`,
   ).run(revokedReason, projectId, snapshotId);
+}
+
+// ---------------------------------------------------------------------------
+// N04：task_operation / operation_attempt / 预算校验与任务状态更新原语
+// ---------------------------------------------------------------------------
+
+export type OperationAttemptSideEffectClass = 'deterministic' | 'external_side_effect';
+export type OperationAttemptBudgetState = 'reserved' | 'settled' | 'released' | 'held_unknown';
+export type OperationAttemptStatus =
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'reconciling'
+  | 'cancelled';
+
+export interface TaskOperationRow {
+  project_id: string;
+  operation_id: string;
+  task_id: string;
+  step_id: string;
+  stage: TaskCheckpointStage;
+  input_spec_revision: number;
+  input_refs: Record<string, unknown>;
+  intent_schema_version: string;
+  intent_object_id: string;
+  intent_hash: string;
+  created_at: string;
+}
+
+export interface JoinedTaskOperationRecord extends TaskOperationRow {
+  operation_kind: string;
+  idempotency_key: string;
+  status: OperationStatus;
+  lease_generation: number;
+  attempt: number;
+  receipt?: Record<string, unknown>;
+  updated_at: string;
+}
+
+export interface OperationAttemptRow {
+  project_id: string;
+  operation_id: string;
+  attempt: number;
+  generation: number;
+  control_revision: number;
+  policy_epoch: string;
+  request_fingerprint: string;
+  side_effect_class: OperationAttemptSideEffectClass;
+  dispatched_at: string | null;
+  external_request_id: string | null;
+  result_object_id: string | null;
+  result_hash: string | null;
+  budget_reserved: BudgetTotals;
+  budget_settled: BudgetTotals | null;
+  budget_state: OperationAttemptBudgetState;
+  status: OperationAttemptStatus;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BudgetLimitSpec {
+  max_model_calls: number;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  max_source_count: number;
+  max_source_bytes: number;
+  deadline_at: string | null;
+}
+
+export interface BudgetAvailabilityResult {
+  ok: boolean;
+  deadline_exceeded: boolean;
+  exceeded_dimensions: Array<keyof BudgetTotals>;
+  usage: TaskBudgetUsageSummary;
+  limits: BudgetLimitSpec;
+  remaining: BudgetTotals;
+  requested: BudgetTotals;
+}
+
+/** 构造全零预算对象。 */
+export function zeroBudgetTotals(): BudgetTotals {
+  return {
+    model_calls: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    source_count: 0,
+    source_bytes: 0,
+  };
+}
+
+/** 规范化并校验预算五维均为非负安全整数（缺少字段默认 0）。 */
+export function normalizeBudgetTotals(
+  input: Partial<BudgetTotals> | undefined,
+  contextName = 'budget',
+): BudgetTotals {
+  const out = zeroBudgetTotals();
+  if (input === undefined) {
+    return out;
+  }
+  const allowed = new Set<string>([
+    'model_calls',
+    'input_tokens',
+    'output_tokens',
+    'source_count',
+    'source_bytes',
+  ]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new ResearchCoreError(
+        VALIDATION_BLOCKED,
+        `${contextName} 包含未声明预算字段 '${key}'`,
+        {
+          details: { reason: 'schema_validation_failed', context: contextName, field: key },
+        },
+      );
+    }
+  }
+  for (const key of [
+    'model_calls',
+    'input_tokens',
+    'output_tokens',
+    'source_count',
+    'source_bytes',
+  ] as const) {
+    const value = input[key];
+    if (value !== undefined) {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+        throw new ResearchCoreError(
+          VALIDATION_BLOCKED,
+          `${contextName}.${key} 必须是非负安全整数`,
+          {
+            details: { reason: 'schema_validation_failed', context: contextName, field: key },
+          },
+        );
+      }
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** 计算预算剩余额度（各维下限截断到 0，供用户与 E12 诊断展示）。 */
+export function computeRemainingBudget(
+  limits: BudgetLimitSpec,
+  usage: TaskBudgetUsageSummary,
+): BudgetTotals {
+  return {
+    model_calls: Math.max(0, limits.max_model_calls - usage.total_committed.model_calls),
+    input_tokens: Math.max(0, limits.max_input_tokens - usage.total_committed.input_tokens),
+    output_tokens: Math.max(0, limits.max_output_tokens - usage.total_committed.output_tokens),
+    source_count: Math.max(0, limits.max_source_count - usage.total_committed.source_count),
+    source_bytes: Math.max(0, limits.max_source_bytes - usage.total_committed.source_bytes),
+  };
+}
+
+/**
+ * 核对任务预算与持久化墙钟截止时间（N02 §2.1、E12）：
+ *   - 墙钟时间到达或超过 deadline_at → deadline_exceeded=true；
+ *   - 任意维度 total_committed + requested > max_* → 列入 exceeded_dimensions。
+ * 已结算 + reserved + held_unknown 全部计入 total_committed，结果不明的占用永不释放为零。
+ */
+export function checkTaskBudgetAvailability(
+  limits: BudgetLimitSpec,
+  usage: TaskBudgetUsageSummary,
+  requested: BudgetTotals,
+  nowIso: string,
+): BudgetAvailabilityResult {
+  const remaining = computeRemainingBudget(limits, usage);
+  let deadlineExceeded = false;
+  if (limits.deadline_at !== null) {
+    const nowMs = Date.parse(nowIso);
+    const deadlineMs = Date.parse(limits.deadline_at);
+    if (Number.isFinite(nowMs) && Number.isFinite(deadlineMs) && nowMs >= deadlineMs) {
+      deadlineExceeded = true;
+    }
+  }
+
+  const exceeded: Array<keyof BudgetTotals> = [];
+  if (usage.total_committed.model_calls + requested.model_calls > limits.max_model_calls) {
+    exceeded.push('model_calls');
+  }
+  if (usage.total_committed.input_tokens + requested.input_tokens > limits.max_input_tokens) {
+    exceeded.push('input_tokens');
+  }
+  if (usage.total_committed.output_tokens + requested.output_tokens > limits.max_output_tokens) {
+    exceeded.push('output_tokens');
+  }
+  if (usage.total_committed.source_count + requested.source_count > limits.max_source_count) {
+    exceeded.push('source_count');
+  }
+  if (usage.total_committed.source_bytes + requested.source_bytes > limits.max_source_bytes) {
+    exceeded.push('source_bytes');
+  }
+
+  return {
+    ok: !deadlineExceeded && exceeded.length === 0,
+    deadline_exceeded: deadlineExceeded,
+    exceeded_dimensions: exceeded,
+    usage,
+    limits,
+    remaining,
+    requested,
+  };
+}
+
+/** N02 §6.2.4 规范请求指纹：stableHash({ project_id, operation_id, attempt, generation, intent_hash })。 */
+export function computeRequestFingerprint(input: {
+  project_id: string;
+  operation_id: string;
+  attempt: number;
+  generation: number;
+  intent_hash: string;
+}): string {
+  return stableHash({
+    project_id: input.project_id,
+    operation_id: input.operation_id,
+    attempt: input.attempt,
+    generation: input.generation,
+    intent_hash: input.intent_hash,
+  });
+}
+
+export function updateTaskStatusAndControlInTx(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+  opts: { status?: TaskStatus; incrementControlRevision?: boolean },
+): TaskRow {
+  const task = loadTaskRow(db, projectId, taskId);
+  if (!task) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, '任务不存在或不属于当前项目', {
+      details: { reason: 'task_not_found', task_id: taskId },
+    });
+  }
+  const nextStatus = opts.status ?? task.status;
+  const nextControlRevision = opts.incrementControlRevision
+    ? task.control_revision + 1
+    : task.control_revision;
+  db.prepare(
+    `UPDATE task
+        SET status = ?, control_revision = ?
+      WHERE project_id = ? AND task_id = ?`,
+  ).run(nextStatus, nextControlRevision, projectId, taskId);
+  return {
+    ...task,
+    status: nextStatus,
+    control_revision: nextControlRevision,
+  };
+}
+
+export function insertTaskOperationRow(db: DatabaseSync, row: TaskOperationRow): void {
+  db.prepare(
+    `INSERT INTO task_operation (
+       project_id, operation_id, task_id, step_id, stage, input_spec_revision,
+       input_refs, intent_schema_version, intent_object_id, intent_hash, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.operation_id,
+    row.task_id,
+    row.step_id,
+    row.stage,
+    row.input_spec_revision,
+    canonicalJsonStringify(row.input_refs),
+    row.intent_schema_version,
+    row.intent_object_id,
+    row.intent_hash,
+    row.created_at,
+  );
+}
+
+interface RawTaskOperationRow {
+  project_id: string;
+  operation_id: string;
+  task_id: string;
+  step_id: string;
+  stage: string;
+  input_spec_revision: number | bigint;
+  input_refs: string;
+  intent_schema_version: string;
+  intent_object_id: string;
+  intent_hash: string;
+  created_at: string;
+}
+
+function mapTaskOperationRow(row: RawTaskOperationRow): TaskOperationRow {
+  return {
+    project_id: row.project_id,
+    operation_id: row.operation_id,
+    task_id: row.task_id,
+    step_id: row.step_id,
+    stage: row.stage as TaskCheckpointStage,
+    input_spec_revision: Number(row.input_spec_revision),
+    input_refs: JSON.parse(row.input_refs) as Record<string, unknown>,
+    intent_schema_version: row.intent_schema_version,
+    intent_object_id: row.intent_object_id,
+    intent_hash: row.intent_hash,
+    created_at: row.created_at,
+  };
+}
+
+export function loadTaskOperationRow(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+): TaskOperationRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, operation_id, task_id, step_id, stage, input_spec_revision,
+              input_refs, intent_schema_version, intent_object_id, intent_hash, created_at
+         FROM task_operation
+        WHERE project_id = ? AND operation_id = ?`,
+    )
+    .get(projectId, operationId) as RawTaskOperationRow | undefined;
+  return row ? mapTaskOperationRow(row) : undefined;
+}
+
+export function listTaskOperationsByTask(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+  opts: { statuses?: readonly OperationStatus[] } = {},
+): JoinedTaskOperationRecord[] {
+  const params: Array<string | number> = [projectId, taskId];
+  let statusClause = '';
+  if (opts.statuses && opts.statuses.length > 0) {
+    statusClause = `AND o.status IN (${opts.statuses.map(() => '?').join(', ')})`;
+    params.push(...opts.statuses);
+  }
+  const rows = db
+    .prepare(
+      `SELECT t.project_id, t.operation_id, t.task_id, t.step_id, t.stage,
+              t.input_spec_revision, t.input_refs, t.intent_schema_version,
+              t.intent_object_id, t.intent_hash, t.created_at,
+              o.operation_kind, o.idempotency_key, o.status, o.lease_generation,
+              o.attempt, o.receipt, o.updated_at
+         FROM task_operation t
+         JOIN operation o
+           ON o.project_id = t.project_id AND o.operation_id = t.operation_id
+        WHERE t.project_id = ? AND t.task_id = ?
+          ${statusClause}
+        ORDER BY t.created_at ASC, t.operation_id ASC`,
+    )
+    .all(...params) as unknown as Array<
+    RawTaskOperationRow & {
+      operation_kind: string;
+      idempotency_key: string;
+      status: string;
+      lease_generation: number | bigint;
+      attempt: number | bigint;
+      receipt: string | null;
+      updated_at: string;
+    }
+  >;
+  return rows.map((row) => ({
+    ...mapTaskOperationRow(row),
+    operation_kind: row.operation_kind,
+    idempotency_key: row.idempotency_key,
+    status: row.status as OperationStatus,
+    lease_generation: Number(row.lease_generation),
+    attempt: Number(row.attempt),
+    ...(row.receipt !== null ? { receipt: JSON.parse(row.receipt) as Record<string, unknown> } : {}),
+    updated_at: row.updated_at,
+  }));
+}
+
+interface RawOperationAttemptRow {
+  project_id: string;
+  operation_id: string;
+  attempt: number | bigint;
+  generation: number | bigint;
+  control_revision: number | bigint;
+  policy_epoch: string;
+  request_fingerprint: string;
+  side_effect_class: string;
+  dispatched_at: string | null;
+  external_request_id: string | null;
+  result_object_id: string | null;
+  result_hash: string | null;
+  budget_reserved: string;
+  budget_settled: string | null;
+  budget_state: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapOperationAttemptRow(row: RawOperationAttemptRow): OperationAttemptRow {
+  return {
+    project_id: row.project_id,
+    operation_id: row.operation_id,
+    attempt: Number(row.attempt),
+    generation: Number(row.generation),
+    control_revision: Number(row.control_revision),
+    policy_epoch: row.policy_epoch,
+    request_fingerprint: row.request_fingerprint,
+    side_effect_class: row.side_effect_class as OperationAttemptSideEffectClass,
+    dispatched_at: row.dispatched_at,
+    external_request_id: row.external_request_id,
+    result_object_id: row.result_object_id,
+    result_hash: row.result_hash,
+    budget_reserved: JSON.parse(row.budget_reserved) as BudgetTotals,
+    budget_settled:
+      row.budget_settled === null ? null : (JSON.parse(row.budget_settled) as BudgetTotals),
+    budget_state: row.budget_state as OperationAttemptBudgetState,
+    status: row.status as OperationAttemptStatus,
+    note: row.note,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function insertOperationAttemptRow(db: DatabaseSync, row: OperationAttemptRow): void {
+  db.prepare(
+    `INSERT INTO operation_attempt (
+       project_id, operation_id, attempt, generation, control_revision, policy_epoch,
+       request_fingerprint, side_effect_class, dispatched_at, external_request_id,
+       result_object_id, result_hash, budget_reserved, budget_settled, budget_state,
+       status, note, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.operation_id,
+    row.attempt,
+    row.generation,
+    row.control_revision,
+    row.policy_epoch,
+    row.request_fingerprint,
+    row.side_effect_class,
+    row.dispatched_at,
+    row.external_request_id,
+    row.result_object_id,
+    row.result_hash,
+    canonicalJsonStringify(row.budget_reserved),
+    row.budget_settled === null ? null : canonicalJsonStringify(row.budget_settled),
+    row.budget_state,
+    row.status,
+    row.note,
+    row.created_at,
+    row.updated_at,
+  );
+}
+
+export function loadOperationAttemptRow(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+  attempt: number,
+): OperationAttemptRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, operation_id, attempt, generation, control_revision, policy_epoch,
+              request_fingerprint, side_effect_class, dispatched_at, external_request_id,
+              result_object_id, result_hash, budget_reserved, budget_settled, budget_state,
+              status, note, created_at, updated_at
+         FROM operation_attempt
+        WHERE project_id = ? AND operation_id = ? AND attempt = ?`,
+    )
+    .get(projectId, operationId, attempt) as RawOperationAttemptRow | undefined;
+  return row ? mapOperationAttemptRow(row) : undefined;
+}
+
+export function loadLatestOperationAttemptRow(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+): OperationAttemptRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, operation_id, attempt, generation, control_revision, policy_epoch,
+              request_fingerprint, side_effect_class, dispatched_at, external_request_id,
+              result_object_id, result_hash, budget_reserved, budget_settled, budget_state,
+              status, note, created_at, updated_at
+         FROM operation_attempt
+        WHERE project_id = ? AND operation_id = ?
+        ORDER BY attempt DESC
+        LIMIT 1`,
+    )
+    .get(projectId, operationId) as RawOperationAttemptRow | undefined;
+  return row ? mapOperationAttemptRow(row) : undefined;
+}
+
+export function listOperationAttemptsByOperation(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+): OperationAttemptRow[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, operation_id, attempt, generation, control_revision, policy_epoch,
+              request_fingerprint, side_effect_class, dispatched_at, external_request_id,
+              result_object_id, result_hash, budget_reserved, budget_settled, budget_state,
+              status, note, created_at, updated_at
+         FROM operation_attempt
+        WHERE project_id = ? AND operation_id = ?
+        ORDER BY attempt ASC`,
+    )
+    .all(projectId, operationId) as unknown as RawOperationAttemptRow[];
+  return rows.map(mapOperationAttemptRow);
+}
+
+/**
+ * 更新 operation_attempt 的可变列（严格绕开 trg_operation_attempt_immutable_identity 与
+ * trg_operation_attempt_dispatched_once 保护列）。
+ */
+export function updateOperationAttemptRow(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+  attempt: number,
+  patch: {
+    dispatched_at?: string;
+    external_request_id?: string | null;
+    result_object_id?: string | null;
+    result_hash?: string | null;
+    budget_settled?: BudgetTotals | null;
+    budget_state?: OperationAttemptBudgetState;
+    status?: OperationAttemptStatus;
+    note?: string | null;
+    updated_at: string;
+  },
+): void {
+  const setClauses: string[] = [];
+  const params: Array<string | number | null> = [];
+
+  if (patch.dispatched_at !== undefined) {
+    setClauses.push('dispatched_at = ?');
+    params.push(patch.dispatched_at);
+  }
+  if (patch.external_request_id !== undefined) {
+    setClauses.push('external_request_id = ?');
+    params.push(patch.external_request_id);
+  }
+  if (patch.result_object_id !== undefined) {
+    setClauses.push('result_object_id = ?');
+    params.push(patch.result_object_id);
+  }
+  if (patch.result_hash !== undefined) {
+    setClauses.push('result_hash = ?');
+    params.push(patch.result_hash);
+  }
+  if (patch.budget_settled !== undefined) {
+    setClauses.push('budget_settled = ?');
+    params.push(
+      patch.budget_settled === null ? null : canonicalJsonStringify(patch.budget_settled),
+    );
+  }
+  if (patch.budget_state !== undefined) {
+    setClauses.push('budget_state = ?');
+    params.push(patch.budget_state);
+  }
+  if (patch.status !== undefined) {
+    setClauses.push('status = ?');
+    params.push(patch.status);
+  }
+  if (patch.note !== undefined) {
+    setClauses.push('note = ?');
+    params.push(patch.note);
+  }
+  setClauses.push('updated_at = ?');
+  params.push(patch.updated_at);
+
+  params.push(projectId, operationId, attempt);
+  db.prepare(
+    `UPDATE operation_attempt
+        SET ${setClauses.join(', ')}
+      WHERE project_id = ? AND operation_id = ? AND attempt = ?`,
+  ).run(...params);
 }

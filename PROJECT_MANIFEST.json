@@ -76,10 +76,10 @@
       "report_tree_validation_and_citation_manifest",
       "operations_idempotency_layer",
       "schema_v1_to_v2_migrations_and_revision_mapping",
-      "trusted_context_and_research_object_services_n03"
+      "trusted_context_and_research_object_services_n03",
+      "async_operation_runner_and_recovery_n04"
     ],
     "not_implemented": [
-      "async_operation_runner_and_recovery_n04",
       "report_storage_and_markdown_renderer_n05",
       "validation_service_v0_v4",
       "retrieval_service",
@@ -88,9 +88,9 @@
     ],
     "check_command": "npm install && npm run typecheck && npm test",
     "integration_pending": [
-      "operations_runtime_and_task_wiring"
+      "report_validation_retrieval_and_g1_g2_wiring"
     ],
-    "implementation_scope": "Core foundations, v1->v2 migrations (N02), and N03 trusted-context/persistence services with tests; not an end-to-end runtime or acceptance result."
+    "implementation_scope": "Core foundations, v1->v2 migrations (N02), N03 trusted-context/persistence services, and N04 async operations/recovery runner with tests; not an end-to-end runtime or acceptance result."
   },
   "planned_components": [
     "openclaw_adapter",
@@ -99,5 +99,5 @@
   ],
   "runtime_implemented": false,
   "automatic_installation": false,
-  "status_basis_commit": "de555fb"
+  "status_basis_commit": "cddb03a"
 }

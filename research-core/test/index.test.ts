@@ -70,6 +70,27 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
     'sealSnapshotService',
     'revokeSnapshotService',
     'inspectSnapshotService',
+    // N04 transactional primitives, operations services & single-process runner
+    'beginOperationInTx',
+    'claimLeaseInTx',
+    'submitResultInTx',
+    'markRunningInTx',
+    'markReconcilingInTx',
+    'requeueInterruptedOperationInTx',
+    'resolveReconciliationInTx',
+    'cancelOperationInTx',
+    'bumpGenerationInTx',
+    'purgeExpiredIdempotencyKeysInTx',
+    'registerIngestedSourceInTx',
+    'validateIngestSourceInput',
+    'inspectOperationService',
+    'acceptAsyncTaskOperation',
+    'acceptSourceIngestService',
+    'pauseResearchTaskService',
+    'cancelResearchTaskService',
+    'resumeResearchTaskService',
+    'inspectTaskRecoveryMaterials',
+    'SingleProcessRunner',
   ];
   for (const name of expectedFunctions) {
     assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);

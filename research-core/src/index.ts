@@ -1,9 +1,10 @@
 // Research Core 当前已实现的公共 API 汇总。
 // 范围：码点 span、引文 hash、锚点跨字段校验工具、§8.3 错误码、
 // 存储与资料层（P2）、证据/依赖/快照/报告纯逻辑（P3/P4）、
-// 操作账本与幂等层（P5）、N02 v1→v2 迁移与修订映射、
-// 以及 N03 授权上下文与研究对象持久化服务（tasks/evidence/snapshots）。
-// 不含 OpenClaw 插件、异步操作编排（N04）、报告渲染（N05）、验证服务 V0–V4（N06）与检索服务（N07）。
+// 操作账本与幂等层（P5 + N04 事务内原语）、N02 v1→v2 迁移与修订映射、
+// N03 授权上下文与研究对象持久化服务（tasks/evidence/snapshots）、
+// 以及 N04 异步操作编排、取消、预算与单进程恢复服务（operations/runner）。
+// 不含 OpenClaw 插件、报告渲染（N05）、验证服务 V0–V4（N06）与检索服务（N07）。
 
 export * from './errors.ts';
 export * from './hash.ts';
