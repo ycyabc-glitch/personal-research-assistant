@@ -1,0 +1,1369 @@
+// N03 持久化仓库层：提供事务内可复用的 SQLite 读写原语（不自行开启嵌套事务，
+// 由上层服务以单个 withTransaction 组合 UnitOfWork）。
+// 所有查询一律按 project_id 隔离，杜绝仅凭单 ID 跨项目读取或写入（§10、A20）。
+
+import type { DatabaseSync } from 'node:sqlite';
+
+import { canonicalJsonStringify, sortIds } from '../canonical.ts';
+import type { SourceVersionFreshnessInfo } from '../evidence.ts';
+import type {
+  ParseRevisionRecord,
+  SnapshotRegistry,
+  SourceVersionRecord,
+} from '../snapshot.ts';
+import type {
+  AnchorLocator,
+  ClaimDependency,
+  ClaimRevision,
+  ClaimScope,
+  EvidenceAnchor,
+  EvidenceLinkRevision,
+  QualityFlag,
+  ResearchSnapshot,
+  ReviewRecord,
+} from '../types.ts';
+
+// ---------------------------------------------------------------------------
+// 任务运行状态与行镜像类型
+// ---------------------------------------------------------------------------
+
+export type TaskStatus =
+  | 'Planned'
+  | 'Running'
+  | 'Checking'
+  | 'Waiting'
+  | 'Paused'
+  | 'Reconciling'
+  | 'Done'
+  | 'Failed'
+  | 'Cancelled';
+
+export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = ['Done', 'Failed', 'Cancelled'];
+
+export function isTerminalTaskStatus(status: TaskStatus): boolean {
+  return status === 'Done' || status === 'Failed' || status === 'Cancelled';
+}
+
+export interface TaskRow {
+  project_id: string;
+  task_id: string;
+  status: TaskStatus;
+  spec_revision: number;
+  control_revision: number;
+  created_at: string;
+}
+
+export interface ValidationPolicyRevisionRow {
+  project_id: string;
+  validation_policy_id: string;
+  policy: 'exploratory' | 'standard' | 'reviewed';
+  policy_object_id: string;
+  policy_hash: string;
+  validator_build: string;
+  created_at: string;
+}
+
+export interface TaskSpecRevisionRow {
+  project_id: string;
+  task_id: string;
+  spec_revision: number;
+  spec_object_id: string;
+  spec_hash: string;
+  validation_policy_id: string;
+  deadline_at: string | null;
+  created_at: string;
+}
+
+export type TaskCheckpointStage =
+  | 'plan'
+  | 'ingest'
+  | 'search'
+  | 'evidence'
+  | 'snapshot'
+  | 'compose'
+  | 'validate'
+  | 'deliver'
+  | 'control';
+
+export type TaskCheckpointKind = 'accepted' | 'committed' | 'blocked';
+
+export interface TaskCheckpointRow {
+  project_id: string;
+  task_id: string;
+  checkpoint_revision: number;
+  stage: TaskCheckpointStage;
+  step_id: string;
+  kind: TaskCheckpointKind;
+  input_spec_revision: number;
+  control_revision: number;
+  policy_epoch: string;
+  operation_id: string | null;
+  output_refs: Record<string, unknown>;
+  budget_snapshot: Record<string, unknown> | null;
+  reason_code: string | null;
+  created_at: string;
+}
+
+export interface DocumentBlockChainRow {
+  project_id: string;
+  block_id: string;
+  parse_revision_id: string;
+  source_version_id: string;
+  source_id: string;
+  upstream_source_id: string | null;
+  object_id: string;
+  object_state: 'temporary' | 'visible' | 'deleted';
+  version_label: string;
+  ordinal: number;
+  block_type: string;
+  text: string;
+  text_sha256: string;
+  locator: AnchorLocator;
+  source_map: unknown;
+}
+
+export interface BudgetTotals {
+  model_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  source_count: number;
+  source_bytes: number;
+}
+
+export interface TaskBudgetUsageSummary {
+  settled: BudgetTotals;
+  reserved_or_held_unknown: BudgetTotals;
+  total_committed: BudgetTotals;
+}
+
+function emptyBudget(): BudgetTotals {
+  return {
+    model_calls: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    source_count: 0,
+    source_bytes: 0,
+  };
+}
+
+function addBudgetJson(target: BudgetTotals, jsonText: string | null): void {
+  if (jsonText === null || jsonText.length === 0) {
+    return;
+  }
+  const parsed = JSON.parse(jsonText) as Partial<Record<keyof BudgetTotals, unknown>>;
+  for (const key of ['model_calls', 'input_tokens', 'output_tokens', 'source_count', 'source_bytes'] as const) {
+    const val = parsed[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      target[key] += val;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 验证政策 & 资料集成员
+// ---------------------------------------------------------------------------
+
+export function insertValidationPolicyRevisionRow(
+  db: DatabaseSync,
+  row: ValidationPolicyRevisionRow,
+): void {
+  db.prepare(
+    `INSERT INTO validation_policy_revision (
+       project_id, validation_policy_id, policy, policy_object_id,
+       policy_hash, validator_build, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.validation_policy_id,
+    row.policy,
+    row.policy_object_id,
+    row.policy_hash,
+    row.validator_build,
+    row.created_at,
+  );
+}
+
+export function loadValidationPolicyRevisionRow(
+  db: DatabaseSync,
+  projectId: string,
+  validationPolicyId: string,
+): ValidationPolicyRevisionRow | undefined {
+  return db
+    .prepare(
+      `SELECT project_id, validation_policy_id, policy, policy_object_id,
+              policy_hash, validator_build, created_at
+         FROM validation_policy_revision
+        WHERE project_id = ? AND validation_policy_id = ?`,
+    )
+    .get(projectId, validationPolicyId) as ValidationPolicyRevisionRow | undefined;
+}
+
+export function corpusExistsInProject(
+  db: DatabaseSync,
+  projectId: string,
+  corpusId: string,
+): boolean {
+  const row = db
+    .prepare(`SELECT 1 AS found FROM corpus WHERE project_id = ? AND corpus_id = ?`)
+    .get(projectId, corpusId) as { found?: number } | undefined;
+  return row?.found === 1;
+}
+
+export function addCorpusMemberInTx(
+  db: DatabaseSync,
+  projectId: string,
+  corpusId: string,
+  sourceVersionId: string,
+  createdAt: string,
+): { corpus_revision: number; added: boolean } {
+  const existingActive = db
+    .prepare(
+      `SELECT 1 AS found FROM corpus_member
+        WHERE project_id = ? AND corpus_id = ? AND source_version_id = ? AND removed_in_revision IS NULL`,
+    )
+    .get(projectId, corpusId, sourceVersionId) as { found?: number } | undefined;
+  const corpusRow = db
+    .prepare(`SELECT revision FROM corpus WHERE project_id = ? AND corpus_id = ?`)
+    .get(projectId, corpusId) as { revision: number | bigint } | undefined;
+  if (!corpusRow) {
+    throw new Error(`corpus 不存在：project_id=${projectId}, corpus_id=${corpusId}`);
+  }
+  const currentRev = Number(corpusRow.revision);
+  if (existingActive?.found === 1) {
+    return { corpus_revision: currentRev, added: false };
+  }
+  const nextRev = currentRev + 1;
+  db.prepare(`UPDATE corpus SET revision = ? WHERE project_id = ? AND corpus_id = ?`).run(
+    nextRev,
+    projectId,
+    corpusId,
+  );
+  db.prepare(
+    `INSERT INTO corpus_member (
+       project_id, corpus_id, source_version_id, added_in_revision, removed_in_revision, created_at
+     ) VALUES (?, ?, ?, ?, NULL, ?)`,
+  ).run(projectId, corpusId, sourceVersionId, nextRev, createdAt);
+  return { corpus_revision: nextRev, added: true };
+}
+
+export function removeCorpusMemberInTx(
+  db: DatabaseSync,
+  projectId: string,
+  corpusId: string,
+  sourceVersionId: string,
+): { corpus_revision: number; removed: boolean } {
+  const corpusRow = db
+    .prepare(`SELECT revision FROM corpus WHERE project_id = ? AND corpus_id = ?`)
+    .get(projectId, corpusId) as { revision: number | bigint } | undefined;
+  if (!corpusRow) {
+    throw new Error(`corpus 不存在：project_id=${projectId}, corpus_id=${corpusId}`);
+  }
+  const currentRev = Number(corpusRow.revision);
+  const active = db
+    .prepare(
+      `SELECT added_in_revision FROM corpus_member
+        WHERE project_id = ? AND corpus_id = ? AND source_version_id = ? AND removed_in_revision IS NULL`,
+    )
+    .get(projectId, corpusId, sourceVersionId) as { added_in_revision: number | bigint } | undefined;
+  if (!active) {
+    return { corpus_revision: currentRev, removed: false };
+  }
+  const nextRev = currentRev + 1;
+  db.prepare(`UPDATE corpus SET revision = ? WHERE project_id = ? AND corpus_id = ?`).run(
+    nextRev,
+    projectId,
+    corpusId,
+  );
+  db.prepare(
+    `UPDATE corpus_member
+        SET removed_in_revision = ?
+      WHERE project_id = ? AND corpus_id = ? AND source_version_id = ? AND added_in_revision = ?`,
+  ).run(nextRev, projectId, corpusId, sourceVersionId, Number(active.added_in_revision));
+  return { corpus_revision: nextRev, removed: true };
+}
+
+/** 列出指定资料集集合下全部有效（未移除且底层 content_object 为 visible）的 source_version_id。 */
+export function listActiveCorpusSourceVersionIds(
+  db: DatabaseSync,
+  projectId: string,
+  corpusIds: readonly string[],
+): string[] {
+  if (corpusIds.length === 0) {
+    return [];
+  }
+  const placeholders = corpusIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT cm.source_version_id
+         FROM corpus_member cm
+         JOIN source_version sv
+           ON sv.project_id = cm.project_id AND sv.source_version_id = cm.source_version_id
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE cm.project_id = ?
+          AND cm.corpus_id IN (${placeholders})
+          AND cm.removed_in_revision IS NULL
+          AND co.object_state = 'visible'`,
+    )
+    .all(projectId, ...corpusIds) as unknown as Array<{ source_version_id: string }>;
+  return sortIds(rows.map((r) => r.source_version_id));
+}
+
+// ---------------------------------------------------------------------------
+// Task / TaskSpecRevision / TaskCheckpoint
+// ---------------------------------------------------------------------------
+
+export function loadTaskRow(db: DatabaseSync, projectId: string, taskId: string): TaskRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, task_id, status, spec_revision, control_revision, created_at
+         FROM task
+        WHERE project_id = ? AND task_id = ?`,
+    )
+    .get(projectId, taskId) as
+    | {
+        project_id: string;
+        task_id: string;
+        status: string;
+        spec_revision: number | bigint;
+        control_revision: number | bigint;
+        created_at: string;
+      }
+    | undefined;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    project_id: row.project_id,
+    task_id: row.task_id,
+    status: row.status as TaskStatus,
+    spec_revision: Number(row.spec_revision),
+    control_revision: Number(row.control_revision),
+    created_at: row.created_at,
+  };
+}
+
+export function insertTaskRow(db: DatabaseSync, row: TaskRow): void {
+  db.prepare(
+    `INSERT INTO task (project_id, task_id, status, spec_revision, control_revision, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.task_id,
+    row.status,
+    row.spec_revision,
+    row.control_revision,
+    row.created_at,
+  );
+}
+
+export function insertTaskSpecRevisionRow(db: DatabaseSync, row: TaskSpecRevisionRow): void {
+  db.prepare(
+    `INSERT INTO task_spec_revision (
+       project_id, task_id, spec_revision, spec_object_id, spec_hash,
+       validation_policy_id, deadline_at, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.task_id,
+    row.spec_revision,
+    row.spec_object_id,
+    row.spec_hash,
+    row.validation_policy_id,
+    row.deadline_at,
+    row.created_at,
+  );
+}
+
+export function loadTaskSpecRevisionRow(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+  specRevision: number,
+): TaskSpecRevisionRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, task_id, spec_revision, spec_object_id, spec_hash,
+              validation_policy_id, deadline_at, created_at
+         FROM task_spec_revision
+        WHERE project_id = ? AND task_id = ? AND spec_revision = ?`,
+    )
+    .get(projectId, taskId, specRevision) as
+    | {
+        project_id: string;
+        task_id: string;
+        spec_revision: number | bigint;
+        spec_object_id: string;
+        spec_hash: string;
+        validation_policy_id: string;
+        deadline_at: string | null;
+        created_at: string;
+      }
+    | undefined;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    ...row,
+    spec_revision: Number(row.spec_revision),
+  };
+}
+
+export function appendTaskCheckpointRow(
+  db: DatabaseSync,
+  input: Omit<TaskCheckpointRow, 'checkpoint_revision'>,
+): TaskCheckpointRow {
+  const maxRow = db
+    .prepare(
+      `SELECT COALESCE(MAX(checkpoint_revision), 0) AS max_rev
+         FROM task_checkpoint
+        WHERE project_id = ? AND task_id = ?`,
+    )
+    .get(input.project_id, input.task_id) as { max_rev: number | bigint };
+  const nextRevision = Number(maxRow.max_rev) + 1;
+  db.prepare(
+    `INSERT INTO task_checkpoint (
+       project_id, task_id, checkpoint_revision, stage, step_id, kind,
+       input_spec_revision, control_revision, policy_epoch, operation_id,
+       output_refs, budget_snapshot, reason_code, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    input.project_id,
+    input.task_id,
+    nextRevision,
+    input.stage,
+    input.step_id,
+    input.kind,
+    input.input_spec_revision,
+    input.control_revision,
+    input.policy_epoch,
+    input.operation_id,
+    canonicalJsonStringify(input.output_refs),
+    input.budget_snapshot === null ? null : canonicalJsonStringify(input.budget_snapshot),
+    input.reason_code,
+    input.created_at,
+  );
+  return { ...input, checkpoint_revision: nextRevision };
+}
+
+export function listTaskCheckpoints(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+  limit: number,
+): TaskCheckpointRow[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, task_id, checkpoint_revision, stage, step_id, kind,
+              input_spec_revision, control_revision, policy_epoch, operation_id,
+              output_refs, budget_snapshot, reason_code, created_at
+         FROM task_checkpoint
+        WHERE project_id = ? AND task_id = ?
+        ORDER BY checkpoint_revision DESC
+        LIMIT ?`,
+    )
+    .all(projectId, taskId, limit) as unknown as Array<{
+    project_id: string;
+    task_id: string;
+    checkpoint_revision: number | bigint;
+    stage: string;
+    step_id: string;
+    kind: string;
+    input_spec_revision: number | bigint;
+    control_revision: number | bigint;
+    policy_epoch: string;
+    operation_id: string | null;
+    output_refs: string;
+    budget_snapshot: string | null;
+    reason_code: string | null;
+    created_at: string;
+  }>;
+  return rows.map((row) => ({
+    project_id: row.project_id,
+    task_id: row.task_id,
+    checkpoint_revision: Number(row.checkpoint_revision),
+    stage: row.stage as TaskCheckpointStage,
+    step_id: row.step_id,
+    kind: row.kind as TaskCheckpointKind,
+    input_spec_revision: Number(row.input_spec_revision),
+    control_revision: Number(row.control_revision),
+    policy_epoch: row.policy_epoch,
+    operation_id: row.operation_id,
+    output_refs: JSON.parse(row.output_refs) as Record<string, unknown>,
+    budget_snapshot:
+      row.budget_snapshot === null
+        ? null
+        : (JSON.parse(row.budget_snapshot) as Record<string, unknown>),
+    reason_code: row.reason_code,
+    created_at: row.created_at,
+  }));
+}
+
+/** 按持久化 operation_attempt 实时汇总任务的已结算预算与未结算占用（N02 §2.1）。 */
+export function aggregateTaskBudgetUsage(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+): TaskBudgetUsageSummary {
+  const rows = db
+    .prepare(
+      `SELECT oa.budget_reserved, oa.budget_settled, oa.budget_state
+         FROM operation_attempt oa
+         JOIN task_operation to_
+           ON to_.project_id = oa.project_id AND to_.operation_id = oa.operation_id
+        WHERE to_.project_id = ? AND to_.task_id = ?`,
+    )
+    .all(projectId, taskId) as unknown as Array<{
+    budget_reserved: string;
+    budget_settled: string | null;
+    budget_state: string;
+  }>;
+  const settled = emptyBudget();
+  const reservedOrHeld = emptyBudget();
+  for (const row of rows) {
+    if (row.budget_state === 'settled') {
+      addBudgetJson(settled, row.budget_settled);
+    } else if (row.budget_state === 'reserved' || row.budget_state === 'held_unknown') {
+      addBudgetJson(reservedOrHeld, row.budget_reserved);
+    }
+  }
+  return {
+    settled,
+    reserved_or_held_unknown: reservedOrHeld,
+    total_committed: {
+      model_calls: settled.model_calls + reservedOrHeld.model_calls,
+      input_tokens: settled.input_tokens + reservedOrHeld.input_tokens,
+      output_tokens: settled.output_tokens + reservedOrHeld.output_tokens,
+      source_count: settled.source_count + reservedOrHeld.source_count,
+      source_bytes: settled.source_bytes + reservedOrHeld.source_bytes,
+    },
+  };
+}
+
+/** 递增某任务所有非终态关联操作的 lease_generation（research.revise 等控制变更时调用）。 */
+export function bumpActiveTaskOperationsGenerationInTx(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+  updatedAt: string,
+): string[] {
+  const activeOps = db
+    .prepare(
+      `SELECT o.operation_id
+         FROM operation o
+         JOIN task_operation t
+           ON t.project_id = o.project_id AND t.operation_id = o.operation_id
+        WHERE t.project_id = ? AND t.task_id = ?
+          AND o.status IN ('accepted', 'running', 'reconciling')
+        ORDER BY o.operation_id ASC`,
+    )
+    .all(projectId, taskId) as unknown as Array<{ operation_id: string }>;
+  const stmt = db.prepare(
+    `UPDATE operation
+        SET lease_generation = lease_generation + 1, updated_at = ?
+      WHERE project_id = ? AND operation_id = ?`,
+  );
+  for (const row of activeOps) {
+    stmt.run(updatedAt, projectId, row.operation_id);
+  }
+  return activeOps.map((r) => r.operation_id);
+}
+
+// ---------------------------------------------------------------------------
+// DocumentBlock 链路 / EvidenceAnchor / Claim / EvidenceLink / Review / Dependency
+// ---------------------------------------------------------------------------
+
+export function loadDocumentBlockChain(
+  db: DatabaseSync,
+  projectId: string,
+  blockId: string,
+): DocumentBlockChainRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT b.project_id, b.block_id, b.parse_revision_id, pr.source_version_id,
+              sv.source_id, s.upstream_source_id, sv.object_id, co.object_state,
+              sv.version_label, b.ordinal, b.block_type, b.text, b.text_sha256,
+              b.locator, b.source_map
+         FROM document_block b
+         JOIN parse_revision pr
+           ON pr.project_id = b.project_id AND pr.parse_revision_id = b.parse_revision_id
+         JOIN source_version sv
+           ON sv.project_id = pr.project_id AND sv.source_version_id = pr.source_version_id
+         JOIN source s
+           ON s.project_id = sv.project_id AND s.source_id = sv.source_id
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE b.project_id = ? AND b.block_id = ?`,
+    )
+    .get(projectId, blockId) as
+    | {
+        project_id: string;
+        block_id: string;
+        parse_revision_id: string;
+        source_version_id: string;
+        source_id: string;
+        upstream_source_id: string | null;
+        object_id: string;
+        object_state: string;
+        version_label: string;
+        ordinal: number | bigint;
+        block_type: string;
+        text: string;
+        text_sha256: string;
+        locator: string;
+        source_map: string | null;
+      }
+    | undefined;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    project_id: row.project_id,
+    block_id: row.block_id,
+    parse_revision_id: row.parse_revision_id,
+    source_version_id: row.source_version_id,
+    source_id: row.source_id,
+    upstream_source_id: row.upstream_source_id,
+    object_id: row.object_id,
+    object_state: row.object_state as 'temporary' | 'visible' | 'deleted',
+    version_label: row.version_label,
+    ordinal: Number(row.ordinal),
+    block_type: row.block_type,
+    text: row.text,
+    text_sha256: row.text_sha256,
+    locator: JSON.parse(row.locator) as AnchorLocator,
+    source_map: row.source_map === null ? null : (JSON.parse(row.source_map) as unknown),
+  };
+}
+
+export function insertEvidenceAnchorRow(db: DatabaseSync, anchor: EvidenceAnchor): void {
+  db.prepare(
+    `INSERT INTO evidence_anchor (
+       project_id, anchor_id, source_version_id, parse_revision_id, block_id,
+       span_start, span_end, quote, quote_sha256, locator, quality_flags
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    anchor.project_id,
+    anchor.anchor_id,
+    anchor.source_version_id,
+    anchor.parse_revision_id,
+    anchor.block_id,
+    anchor.span.start,
+    anchor.span.end,
+    anchor.quote,
+    anchor.quote_sha256,
+    canonicalJsonStringify(anchor.locator),
+    canonicalJsonStringify(anchor.quality_flags),
+  );
+}
+
+interface RawAnchorRow {
+  project_id: string;
+  anchor_id: string;
+  source_version_id: string;
+  parse_revision_id: string;
+  block_id: string;
+  span_start: number | bigint;
+  span_end: number | bigint;
+  quote: string;
+  quote_sha256: string;
+  locator: string;
+  quality_flags: string;
+}
+
+function mapAnchorRow(row: RawAnchorRow): EvidenceAnchor {
+  return {
+    schema_version: '1.0',
+    anchor_id: row.anchor_id,
+    project_id: row.project_id,
+    source_version_id: row.source_version_id,
+    parse_revision_id: row.parse_revision_id,
+    block_id: row.block_id,
+    span: {
+      start: Number(row.span_start),
+      end: Number(row.span_end),
+    },
+    quote: row.quote,
+    quote_sha256: row.quote_sha256,
+    locator: JSON.parse(row.locator) as AnchorLocator,
+    quality_flags: JSON.parse(row.quality_flags) as QualityFlag[],
+  };
+}
+
+export function loadEvidenceAnchorRow(
+  db: DatabaseSync,
+  projectId: string,
+  anchorId: string,
+): EvidenceAnchor | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, anchor_id, source_version_id, parse_revision_id, block_id,
+              span_start, span_end, quote, quote_sha256, locator, quality_flags
+         FROM evidence_anchor
+        WHERE project_id = ? AND anchor_id = ?`,
+    )
+    .get(projectId, anchorId) as RawAnchorRow | undefined;
+  return row ? mapAnchorRow(row) : undefined;
+}
+
+export function loadEvidenceAnchorsByIds(
+  db: DatabaseSync,
+  projectId: string,
+  anchorIds: readonly string[],
+): Map<string, EvidenceAnchor> {
+  const map = new Map<string, EvidenceAnchor>();
+  if (anchorIds.length === 0) {
+    return map;
+  }
+  const placeholders = anchorIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT project_id, anchor_id, source_version_id, parse_revision_id, block_id,
+              span_start, span_end, quote, quote_sha256, locator, quality_flags
+         FROM evidence_anchor
+        WHERE project_id = ? AND anchor_id IN (${placeholders})`,
+    )
+    .all(projectId, ...anchorIds) as unknown as RawAnchorRow[];
+  for (const row of rows) {
+    map.set(row.anchor_id, mapAnchorRow(row));
+  }
+  return map;
+}
+
+interface RawClaimRevisionRow {
+  project_id: string;
+  claim_revision_id: string;
+  claim_id: string;
+  task_id: string;
+  question_id: string;
+  statement: string;
+  kind: string;
+  scope: string;
+  epistemic_status: string;
+  freshness_status: string;
+  authored_by: string;
+  created_at: string;
+  superseded_by: string | null;
+}
+
+function mapClaimRevisionRow(row: RawClaimRevisionRow): ClaimRevision {
+  return {
+    claim_id: row.claim_id,
+    claim_revision_id: row.claim_revision_id,
+    project_id: row.project_id,
+    task_id: row.task_id,
+    question_id: row.question_id,
+    statement: row.statement,
+    kind: row.kind as ClaimRevision['kind'],
+    scope: JSON.parse(row.scope) as ClaimScope,
+    epistemic_status: row.epistemic_status as ClaimRevision['epistemic_status'],
+    freshness_status: row.freshness_status as ClaimRevision['freshness_status'],
+    authored_by: row.authored_by,
+    created_at: row.created_at,
+    ...(row.superseded_by !== null ? { superseded_by: row.superseded_by } : {}),
+  };
+}
+
+export function insertClaimRowIfNotExists(
+  db: DatabaseSync,
+  projectId: string,
+  claimId: string,
+  createdAt: string,
+): void {
+  db.prepare(
+    `INSERT OR IGNORE INTO claim (project_id, claim_id, created_at) VALUES (?, ?, ?)`,
+  ).run(projectId, claimId, createdAt);
+}
+
+export function insertClaimRevisionRow(db: DatabaseSync, claim: ClaimRevision): void {
+  db.prepare(
+    `INSERT INTO claim_revision (
+       project_id, claim_revision_id, claim_id, task_id, question_id,
+       statement, kind, scope, epistemic_status, freshness_status,
+       authored_by, created_at, superseded_by
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    claim.project_id,
+    claim.claim_revision_id,
+    claim.claim_id,
+    claim.task_id,
+    claim.question_id,
+    claim.statement,
+    claim.kind,
+    canonicalJsonStringify(claim.scope),
+    claim.epistemic_status,
+    claim.freshness_status,
+    claim.authored_by,
+    claim.created_at,
+    claim.superseded_by ?? null,
+  );
+}
+
+export function updateClaimRevisionSupersededBy(
+  db: DatabaseSync,
+  projectId: string,
+  previousRevisionId: string,
+  nextRevisionId: string,
+): void {
+  db.prepare(
+    `UPDATE claim_revision
+        SET superseded_by = ?
+      WHERE project_id = ? AND claim_revision_id = ?`,
+  ).run(nextRevisionId, projectId, previousRevisionId);
+}
+
+export function updateClaimRevisionComputedStatus(
+  db: DatabaseSync,
+  projectId: string,
+  claimRevisionId: string,
+  epistemicStatus: ClaimRevision['epistemic_status'],
+  freshnessStatus: ClaimRevision['freshness_status'],
+): void {
+  db.prepare(
+    `UPDATE claim_revision
+        SET epistemic_status = ?, freshness_status = ?
+      WHERE project_id = ? AND claim_revision_id = ?`,
+  ).run(epistemicStatus, freshnessStatus, projectId, claimRevisionId);
+}
+
+export function loadClaimRevisionRow(
+  db: DatabaseSync,
+  projectId: string,
+  claimRevisionId: string,
+): ClaimRevision | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, claim_revision_id, claim_id, task_id, question_id,
+              statement, kind, scope, epistemic_status, freshness_status,
+              authored_by, created_at, superseded_by
+         FROM claim_revision
+        WHERE project_id = ? AND claim_revision_id = ?`,
+    )
+    .get(projectId, claimRevisionId) as RawClaimRevisionRow | undefined;
+  return row ? mapClaimRevisionRow(row) : undefined;
+}
+
+export function loadClaimRevisionsByIds(
+  db: DatabaseSync,
+  projectId: string,
+  claimRevisionIds: readonly string[],
+): Map<string, ClaimRevision> {
+  const map = new Map<string, ClaimRevision>();
+  if (claimRevisionIds.length === 0) {
+    return map;
+  }
+  const placeholders = claimRevisionIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT project_id, claim_revision_id, claim_id, task_id, question_id,
+              statement, kind, scope, epistemic_status, freshness_status,
+              authored_by, created_at, superseded_by
+         FROM claim_revision
+        WHERE project_id = ? AND claim_revision_id IN (${placeholders})`,
+    )
+    .all(projectId, ...claimRevisionIds) as unknown as RawClaimRevisionRow[];
+  for (const row of rows) {
+    map.set(row.claim_revision_id, mapClaimRevisionRow(row));
+  }
+  return map;
+}
+
+export function loadClaimRevisionsByTask(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+): ClaimRevision[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, claim_revision_id, claim_id, task_id, question_id,
+              statement, kind, scope, epistemic_status, freshness_status,
+              authored_by, created_at, superseded_by
+         FROM claim_revision
+        WHERE project_id = ? AND task_id = ?
+        ORDER BY created_at ASC, claim_revision_id ASC`,
+    )
+    .all(projectId, taskId) as unknown as RawClaimRevisionRow[];
+  return rows.map(mapClaimRevisionRow);
+}
+
+interface RawLinkRow {
+  project_id: string;
+  evidence_link_revision_id: string;
+  claim_revision_id: string;
+  anchor_ids: string;
+  relation: string;
+  authored_by: string;
+  created_at: string;
+}
+
+function mapLinkRow(row: RawLinkRow): EvidenceLinkRevision {
+  return {
+    evidence_link_revision_id: row.evidence_link_revision_id,
+    project_id: row.project_id,
+    claim_revision_id: row.claim_revision_id,
+    anchor_ids: JSON.parse(row.anchor_ids) as string[],
+    relation: row.relation as EvidenceLinkRevision['relation'],
+    authored_by: row.authored_by,
+    created_at: row.created_at,
+  };
+}
+
+export function insertEvidenceLinkRevisionRow(
+  db: DatabaseSync,
+  link: EvidenceLinkRevision,
+  reviewMethod: string | null = null,
+): void {
+  db.prepare(
+    `INSERT INTO evidence_link_revision (
+       project_id, evidence_link_revision_id, claim_revision_id,
+       anchor_ids, relation, review_method, authored_by, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    link.project_id,
+    link.evidence_link_revision_id,
+    link.claim_revision_id,
+    canonicalJsonStringify(link.anchor_ids),
+    link.relation,
+    reviewMethod,
+    link.authored_by,
+    link.created_at,
+  );
+}
+
+export function loadEvidenceLinkRow(
+  db: DatabaseSync,
+  projectId: string,
+  linkId: string,
+): EvidenceLinkRevision | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, evidence_link_revision_id, claim_revision_id,
+              anchor_ids, relation, authored_by, created_at
+         FROM evidence_link_revision
+        WHERE project_id = ? AND evidence_link_revision_id = ?`,
+    )
+    .get(projectId, linkId) as RawLinkRow | undefined;
+  return row ? mapLinkRow(row) : undefined;
+}
+
+export function loadEvidenceLinksByClaimRevision(
+  db: DatabaseSync,
+  projectId: string,
+  claimRevisionId: string,
+): EvidenceLinkRevision[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, evidence_link_revision_id, claim_revision_id,
+              anchor_ids, relation, authored_by, created_at
+         FROM evidence_link_revision
+        WHERE project_id = ? AND claim_revision_id = ?
+        ORDER BY created_at ASC, evidence_link_revision_id ASC`,
+    )
+    .all(projectId, claimRevisionId) as unknown as RawLinkRow[];
+  return rows.map(mapLinkRow);
+}
+
+export function insertReviewRecordRow(db: DatabaseSync, review: ReviewRecord): void {
+  db.prepare(
+    `INSERT INTO review_record (
+       project_id, review_id, subject_type, subject_revision_id,
+       judgement, method, reviewer_build, input_hash, rationale, reviewed_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    review.project_id,
+    review.review_id,
+    review.subject_type,
+    review.subject_revision_id,
+    review.judgement,
+    review.method,
+    review.reviewer_build,
+    review.input_hash,
+    review.rationale,
+    review.reviewed_at,
+  );
+}
+
+export function loadReviewRecordsBySubjects(
+  db: DatabaseSync,
+  projectId: string,
+  subjectType: ReviewRecord['subject_type'],
+  subjectRevisionIds: readonly string[],
+): Map<string, ReviewRecord[]> {
+  const map = new Map<string, ReviewRecord[]>();
+  if (subjectRevisionIds.length === 0) {
+    return map;
+  }
+  const placeholders = subjectRevisionIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT project_id, review_id, subject_type, subject_revision_id,
+              judgement, method, reviewer_build, input_hash, rationale, reviewed_at
+         FROM review_record
+        WHERE project_id = ? AND subject_type = ? AND subject_revision_id IN (${placeholders})
+        ORDER BY reviewed_at ASC, review_id ASC`,
+    )
+    .all(projectId, subjectType, ...subjectRevisionIds) as unknown as ReviewRecord[];
+  for (const row of rows) {
+    const list = map.get(row.subject_revision_id) ?? [];
+    list.push(row);
+    map.set(row.subject_revision_id, list);
+  }
+  return map;
+}
+
+export function insertClaimDependencyRow(db: DatabaseSync, dep: ClaimDependency): void {
+  db.prepare(
+    `INSERT INTO claim_dependency (
+       project_id, claim_dependency_id, parent_claim_revision_id,
+       child_claim_revision_id, dependency_type, rationale, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    dep.project_id,
+    dep.claim_dependency_id,
+    dep.parent_claim_revision_id,
+    dep.child_claim_revision_id,
+    dep.dependency_type,
+    dep.rationale,
+    dep.created_at,
+  );
+}
+
+export function loadAllClaimDependenciesForProject(
+  db: DatabaseSync,
+  projectId: string,
+): ClaimDependency[] {
+  return db
+    .prepare(
+      `SELECT project_id, claim_dependency_id, parent_claim_revision_id,
+              child_claim_revision_id, dependency_type, rationale, created_at
+         FROM claim_dependency
+        WHERE project_id = ?
+        ORDER BY created_at ASC, claim_dependency_id ASC`,
+    )
+    .all(projectId) as unknown as ClaimDependency[];
+}
+
+export function loadSourceVersionFreshnessMap(
+  db: DatabaseSync,
+  projectId: string,
+  sourceVersionIds: readonly string[],
+): Map<string, SourceVersionFreshnessInfo & { object_state: string; source_id: string }> {
+  const map = new Map<string, SourceVersionFreshnessInfo & { object_state: string; source_id: string }>();
+  if (sourceVersionIds.length === 0) {
+    return map;
+  }
+  const placeholders = sourceVersionIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT sv.source_version_id, sv.version_label, sv.source_id, co.object_state
+         FROM source_version sv
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE sv.project_id = ? AND sv.source_version_id IN (${placeholders})`,
+    )
+    .all(projectId, ...sourceVersionIds) as unknown as Array<{
+    source_version_id: string;
+    version_label: string;
+    source_id: string;
+    object_state: string;
+  }>;
+  for (const row of rows) {
+    map.set(row.source_version_id, {
+      source_version_id: row.source_version_id,
+      version_label: row.version_label,
+      published_at: null,
+      object_state: row.object_state,
+      source_id: row.source_id,
+    });
+  }
+  return map;
+}
+
+/**
+ * 沿 source.upstream_source_id 向上回溯根来源 ID，为一组 EvidenceLinkRevision 构建
+ * 独立来源链映射（A12 / E13：同一原始来源的转载合并计 1 条来源链）。
+ * 若单个链接的多个锚点指向多条根链，以排序后组合键标识该链接的根链集合。
+ */
+export function resolveLinkSourceChainIds(
+  db: DatabaseSync,
+  projectId: string,
+  links: readonly EvidenceLinkRevision[],
+  anchorsById: ReadonlyMap<string, EvidenceAnchor>,
+): Map<string, string> {
+  const sourceRows = db
+    .prepare(`SELECT source_id, upstream_source_id FROM source WHERE project_id = ?`)
+    .all(projectId) as unknown as Array<{ source_id: string; upstream_source_id: string | null }>;
+  const upstreamBySource = new Map<string, string | null>();
+  for (const row of sourceRows) {
+    upstreamBySource.set(row.source_id, row.upstream_source_id);
+  }
+
+  const rootSourceOf = (sourceId: string): string => {
+    const visited = new Set<string>();
+    let current = sourceId;
+    while (!visited.has(current)) {
+      visited.add(current);
+      const up = upstreamBySource.get(current);
+      if (up === null || up === undefined) {
+        return current;
+      }
+      current = up;
+    }
+    return current;
+  };
+
+  const svIds = new Set<string>();
+  for (const link of links) {
+    for (const anchorId of link.anchor_ids) {
+      const anchor = anchorsById.get(anchorId);
+      if (anchor) {
+        svIds.add(anchor.source_version_id);
+      }
+    }
+  }
+  const svMap = loadSourceVersionFreshnessMap(db, projectId, [...svIds]);
+
+  const result = new Map<string, string>();
+  for (const link of links) {
+    const roots = new Set<string>();
+    for (const anchorId of link.anchor_ids) {
+      const anchor = anchorsById.get(anchorId);
+      if (!anchor) {
+        continue;
+      }
+      const svInfo = svMap.get(anchor.source_version_id);
+      if (svInfo) {
+        roots.add(rootSourceOf(svInfo.source_id));
+      }
+    }
+    if (roots.size > 0) {
+      result.set(link.evidence_link_revision_id, sortIds([...roots]).join('|'));
+    }
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// ResearchSnapshot 读写与 SnapshotRegistry 组装
+// ---------------------------------------------------------------------------
+
+export function buildSnapshotRegistryFromDb(
+  db: DatabaseSync,
+  projectId: string,
+  ids: {
+    source_version_ids: readonly string[];
+    parse_revision_ids: readonly string[];
+    claim_revision_ids: readonly string[];
+    evidence_link_revision_ids: readonly string[];
+    review_record_ids: readonly string[];
+    claim_dependency_ids: readonly string[];
+  },
+): SnapshotRegistry {
+  const sourceVersionsById = new Map<string, SourceVersionRecord>();
+  if (ids.source_version_ids.length > 0) {
+    const ph = ids.source_version_ids.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT project_id, source_version_id FROM source_version
+          WHERE project_id = ? AND source_version_id IN (${ph})`,
+      )
+      .all(projectId, ...ids.source_version_ids) as unknown as SourceVersionRecord[];
+    for (const row of rows) {
+      sourceVersionsById.set(row.source_version_id, row);
+    }
+  }
+
+  const parseRevisionsById = new Map<string, ParseRevisionRecord>();
+  if (ids.parse_revision_ids.length > 0) {
+    const ph = ids.parse_revision_ids.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT project_id, parse_revision_id, source_version_id FROM parse_revision
+          WHERE project_id = ? AND parse_revision_id IN (${ph})`,
+      )
+      .all(projectId, ...ids.parse_revision_ids) as unknown as ParseRevisionRecord[];
+    for (const row of rows) {
+      parseRevisionsById.set(row.parse_revision_id, row);
+    }
+  }
+
+  const claimsById = loadClaimRevisionsByIds(db, projectId, ids.claim_revision_ids);
+
+  const evidenceLinksById = new Map<string, EvidenceLinkRevision>();
+  const allAnchorIds = new Set<string>();
+  if (ids.evidence_link_revision_ids.length > 0) {
+    const ph = ids.evidence_link_revision_ids.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT project_id, evidence_link_revision_id, claim_revision_id,
+                anchor_ids, relation, authored_by, created_at
+           FROM evidence_link_revision
+          WHERE project_id = ? AND evidence_link_revision_id IN (${ph})`,
+      )
+      .all(projectId, ...ids.evidence_link_revision_ids) as unknown as RawLinkRow[];
+    for (const row of rows) {
+      const link = mapLinkRow(row);
+      evidenceLinksById.set(link.evidence_link_revision_id, link);
+      for (const anchorId of link.anchor_ids) {
+        allAnchorIds.add(anchorId);
+      }
+    }
+  }
+
+  const anchorsById = loadEvidenceAnchorsByIds(db, projectId, [...allAnchorIds]);
+
+  const reviewRecordsById = new Map<string, ReviewRecord>();
+  if (ids.review_record_ids.length > 0) {
+    const ph = ids.review_record_ids.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT project_id, review_id, subject_type, subject_revision_id,
+                judgement, method, reviewer_build, input_hash, rationale, reviewed_at
+           FROM review_record
+          WHERE project_id = ? AND review_id IN (${ph})`,
+      )
+      .all(projectId, ...ids.review_record_ids) as unknown as ReviewRecord[];
+    for (const row of rows) {
+      reviewRecordsById.set(row.review_id, row);
+    }
+  }
+
+  const claimDependenciesById = new Map<string, ClaimDependency>();
+  if (ids.claim_dependency_ids.length > 0) {
+    const ph = ids.claim_dependency_ids.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT project_id, claim_dependency_id, parent_claim_revision_id,
+                child_claim_revision_id, dependency_type, rationale, created_at
+           FROM claim_dependency
+          WHERE project_id = ? AND claim_dependency_id IN (${ph})`,
+      )
+      .all(projectId, ...ids.claim_dependency_ids) as unknown as ClaimDependency[];
+    for (const row of rows) {
+      claimDependenciesById.set(row.claim_dependency_id, row);
+    }
+  }
+
+  return {
+    source_versions_by_id: sourceVersionsById,
+    parse_revisions_by_id: parseRevisionsById,
+    claims_by_id: claimsById,
+    evidence_links_by_id: evidenceLinksById,
+    anchors_by_id: anchorsById,
+    review_records_by_id: reviewRecordsById,
+    claim_dependencies_by_id: claimDependenciesById,
+  };
+}
+
+export function insertResearchSnapshotRow(db: DatabaseSync, snapshot: ResearchSnapshot): void {
+  db.prepare(
+    `INSERT INTO research_snapshot (
+       project_id, snapshot_id, task_id, state, task_spec_revision,
+       question_ids, source_version_ids, parse_revision_ids,
+       claim_revision_ids, evidence_link_revision_ids, review_record_ids,
+       claim_dependency_ids, retrieval_config, validation_policy_id,
+       policy_epoch, sealed_manifest_hash, sealed_at, revoked_reason
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    snapshot.project_id,
+    snapshot.snapshot_id,
+    snapshot.task_id,
+    snapshot.state,
+    snapshot.task_spec_revision,
+    canonicalJsonStringify(sortIds(snapshot.question_ids)),
+    canonicalJsonStringify(sortIds(snapshot.source_version_ids)),
+    canonicalJsonStringify(sortIds(snapshot.parse_revision_ids)),
+    canonicalJsonStringify(sortIds(snapshot.claim_revision_ids)),
+    canonicalJsonStringify(sortIds(snapshot.evidence_link_revision_ids)),
+    canonicalJsonStringify(sortIds(snapshot.review_record_ids)),
+    canonicalJsonStringify(sortIds(snapshot.claim_dependency_ids)),
+    snapshot.retrieval_config === undefined ? null : canonicalJsonStringify(snapshot.retrieval_config),
+    snapshot.validation_policy_id,
+    snapshot.policy_epoch,
+    snapshot.sealed_manifest_hash ?? null,
+    snapshot.sealed_at ?? null,
+    snapshot.revoked_reason ?? null,
+  );
+}
+
+export function loadResearchSnapshotRow(
+  db: DatabaseSync,
+  projectId: string,
+  snapshotId: string,
+): ResearchSnapshot | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, snapshot_id, task_id, state, task_spec_revision,
+              question_ids, source_version_ids, parse_revision_ids,
+              claim_revision_ids, evidence_link_revision_ids, review_record_ids,
+              claim_dependency_ids, retrieval_config, validation_policy_id,
+              policy_epoch, sealed_manifest_hash, sealed_at, revoked_reason
+         FROM research_snapshot
+        WHERE project_id = ? AND snapshot_id = ?`,
+    )
+    .get(projectId, snapshotId) as
+    | {
+        project_id: string;
+        snapshot_id: string;
+        task_id: string;
+        state: string;
+        task_spec_revision: string;
+        question_ids: string;
+        source_version_ids: string;
+        parse_revision_ids: string;
+        claim_revision_ids: string;
+        evidence_link_revision_ids: string;
+        review_record_ids: string;
+        claim_dependency_ids: string;
+        retrieval_config: string | null;
+        validation_policy_id: string;
+        policy_epoch: string;
+        sealed_manifest_hash: string | null;
+        sealed_at: string | null;
+        revoked_reason: string | null;
+      }
+    | undefined;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    snapshot_id: row.snapshot_id,
+    project_id: row.project_id,
+    task_id: row.task_id,
+    state: row.state as ResearchSnapshot['state'],
+    task_spec_revision: row.task_spec_revision,
+    question_ids: JSON.parse(row.question_ids) as string[],
+    source_version_ids: JSON.parse(row.source_version_ids) as string[],
+    parse_revision_ids: JSON.parse(row.parse_revision_ids) as string[],
+    claim_revision_ids: JSON.parse(row.claim_revision_ids) as string[],
+    evidence_link_revision_ids: JSON.parse(row.evidence_link_revision_ids) as string[],
+    review_record_ids: JSON.parse(row.review_record_ids) as string[],
+    claim_dependency_ids: JSON.parse(row.claim_dependency_ids) as string[],
+    ...(row.retrieval_config !== null
+      ? {
+          retrieval_config: JSON.parse(row.retrieval_config) as Record<
+            string,
+            string | number | boolean
+          >,
+        }
+      : {}),
+    validation_policy_id: row.validation_policy_id,
+    policy_epoch: row.policy_epoch,
+    ...(row.sealed_manifest_hash !== null ? { sealed_manifest_hash: row.sealed_manifest_hash } : {}),
+    ...(row.sealed_at !== null ? { sealed_at: row.sealed_at } : {}),
+    ...(row.revoked_reason !== null ? { revoked_reason: row.revoked_reason } : {}),
+  };
+}
+
+export function updateResearchSnapshotRevoked(
+  db: DatabaseSync,
+  projectId: string,
+  snapshotId: string,
+  revokedReason: string,
+): void {
+  db.prepare(
+    `UPDATE research_snapshot
+        SET state = 'revoked', revoked_reason = ?
+      WHERE project_id = ? AND snapshot_id = ?`,
+  ).run(revokedReason, projectId, snapshotId);
+}

@@ -75,20 +75,22 @@
       "snapshot_seal_and_revoke",
       "report_tree_validation_and_citation_manifest",
       "operations_idempotency_layer",
-      "schema_v1_to_v2_migrations_and_revision_mapping"
+      "schema_v1_to_v2_migrations_and_revision_mapping",
+      "trusted_context_and_research_object_services_n03"
     ],
     "not_implemented": [
+      "async_operation_runner_and_recovery_n04",
+      "report_storage_and_markdown_renderer_n05",
       "validation_service_v0_v4",
-      "storage_wiring_for_evidence_logic",
       "retrieval_service",
       "openclaw_adapter",
-      "task_executor_and_end_to_end_recovery"
+      "end_to_end_runtime_and_g1_g2_acceptance"
     ],
     "check_command": "npm install && npm run typecheck && npm test",
     "integration_pending": [
       "operations_runtime_and_task_wiring"
     ],
-    "implementation_scope": "Module implementations, v1->v2 migration layer, and test definitions; not an end-to-end runtime or acceptance result."
+    "implementation_scope": "Core foundations, v1->v2 migrations (N02), and N03 trusted-context/persistence services with tests; not an end-to-end runtime or acceptance result."
   },
   "planned_components": [
     "openclaw_adapter",
