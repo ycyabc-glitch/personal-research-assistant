@@ -916,6 +916,49 @@ export interface RegisterReviewRecordData {
   impacted_descendant_claim_ids: string[];
 }
 
+/** 计算 evidence_link_revision 复核记录的权威 input_hash（§4.3，供 N03 写入与 N06 V2 复核共享）。 */
+export function computeEvidenceLinkReviewInputHash(
+  link: EvidenceLinkRevision,
+  claim: Pick<ClaimRevision, 'claim_revision_id' | 'statement' | 'kind' | 'scope'>,
+  anchorsById: ReadonlyMap<string, EvidenceAnchor>,
+): string {
+  return stableHash({
+    subject_type: 'evidence_link_revision',
+    link,
+    claim: {
+      claim_revision_id: claim.claim_revision_id,
+      statement: claim.statement,
+      kind: claim.kind,
+      scope: claim.scope,
+    },
+    anchors: link.anchor_ids.map((id) => anchorsById.get(id) ?? null),
+  });
+}
+
+/** 计算 claim_revision 复核记录的权威 input_hash（§4.3，供 N03 写入与 N06 V2/交付复核共享）。 */
+export function computeClaimReviewInputHash(
+  claim: Pick<ClaimRevision, 'claim_revision_id' | 'statement' | 'kind' | 'scope'>,
+): string {
+  return stableHash({
+    subject_type: 'claim_revision',
+    claim_revision_id: claim.claim_revision_id,
+    statement: claim.statement,
+    kind: claim.kind,
+    scope: claim.scope,
+  });
+}
+
+/** 计算 report_revision 复核记录的权威 input_hash（§4.3，供 N03 写入与 N06 V2 复核共享）。 */
+export function computeReportReviewInputHash(rr: {
+  report_revision_id: string;
+  snapshot_id: string;
+  tree_hash: string;
+  citation_manifest_hash: string;
+  artifact_hash: string | null;
+}): string {
+  return stableHash({ subject_type: 'report_revision', ...rr });
+}
+
 export async function registerReviewRecordService(
   db: DatabaseSync,
   objectsRoot: string,
@@ -1003,17 +1046,7 @@ export async function registerReviewRecordService(
           });
         }
         const anchors = loadEvidenceAnchorsByIds(db, context.project_id, link.anchor_ids);
-        inputHash = stableHash({
-          subject_type: subjectType,
-          link,
-          claim: {
-            claim_revision_id: claim.claim_revision_id,
-            statement: claim.statement,
-            kind: claim.kind,
-            scope: claim.scope,
-          },
-          anchors: link.anchor_ids.map((id) => anchors.get(id) ?? null),
-        });
+        inputHash = computeEvidenceLinkReviewInputHash(link, claim, anchors);
         boundClaimRevisionId = claim.claim_revision_id;
         boundTaskId = claim.task_id;
       } else if (subjectType === 'claim_revision') {
@@ -1023,13 +1056,7 @@ export async function registerReviewRecordService(
             details: { reason: 'subject_not_in_project', subject_revision_id: subjectRevisionId },
           });
         }
-        inputHash = stableHash({
-          subject_type: subjectType,
-          claim_revision_id: claim.claim_revision_id,
-          statement: claim.statement,
-          kind: claim.kind,
-          scope: claim.scope,
-        });
+        inputHash = computeClaimReviewInputHash(claim);
         boundClaimRevisionId = claim.claim_revision_id;
         boundTaskId = claim.task_id;
       } else if (subjectType === 'report_revision') {
@@ -1053,7 +1080,7 @@ export async function registerReviewRecordService(
             details: { reason: 'subject_not_in_project', subject_revision_id: subjectRevisionId },
           });
         }
-        inputHash = stableHash({ subject_type: subjectType, ...rr });
+        inputHash = computeReportReviewInputHash(rr);
       } else {
         throw new ResearchCoreError(VALIDATION_BLOCKED, 'subject_type 取值非法', {
           details: { reason: 'invalid_subject_type' },

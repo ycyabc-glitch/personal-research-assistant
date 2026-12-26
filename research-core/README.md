@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N05 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染。详见下文各节。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N05）中共同执行。完整 V0–V4 验证服务与交付门禁（N06）尚未实现，不能由单点检查推断完整验证闭环已验收。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N06 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染，以及 V0–V4 分层验证与受控交付门禁。详见下文各节。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N06）中共同执行。有限检索服务（N07）与 G1/G2 端到端集成验收（N08–N10）尚未完成，不能由单元测试推断端到端系统已验收。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块没有模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；OpenClaw 插件、完整 V0–V4 验证与交付服务（N06）、有限检索服务（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
+- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、有限检索服务（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -190,4 +190,18 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `src/render/markdown.ts`：纯函数受约束确定性 Markdown 渲染器（`renderReportTreeToMarkdown`、`MARKDOWN_RENDERER_BUILD`、`CITATION_SECTION_HEADING`）仅依据已登记结论/锚点/依赖/缺口渲染（含 `AnchorLocator` 三型定位、`ClaimScope` 适用范围与冲突节点独立来源链统计），对 HTML 与 Markdown 控制符（含 `[N]` 与 `|`）做安全转义；`verifyRenderedMarkdownArtifact` / `detectRawHtmlInMarkdown` / `extractUnescapedCitationNumbers` 核验防截断、零原始 HTML 与正文/引用清单编号精确一致（E11）。
 - `src/services/reports.ts`：`composeReportService`（`report.compose`，要求 `sealed` 快照、实时 `policy_epoch`、任务规格修订与模板一致，事务外将 ReportTree / CitationManifest / 可选 Markdown 字节写入不可变 `content_object`，单短事务落盘 `report_revision(delivery_status='draft')`、`report_payload`、`citation_manifest_entry` 与检查点）；`renderReportArtifactService`（写一次 `artifact_object_id` 挂接与确定性重渲染核验，字节或构建不同禁止原地覆盖）；`inspectReportRevisionService`（重启后复查实时权限/撤权/删除与磁盘 SHA-256、可选确定性重渲染比对，缺失 `report_payload` 时显式拒绝 `missing_recovery_material`）。
 
-对应测试文件：`test/services-n05.test.ts`（覆盖 E02、E08、E09/D09、E11、纯渲染器空引用边界与 E14 缺失恢复材料）、`test/report.test.ts` 新增 N05 用例及 `test/index.test.ts` 导出校验。V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
+对应测试文件：`test/services-n05.test.ts`（覆盖 E02、E08、E09/D09、E11、纯渲染器空引用边界与 E14 缺失恢复材料）、`test/report.test.ts` 新增 N05 用例及 `test/index.test.ts` 导出校验。
+
+## 分层验证与受控交付（N06）
+
+`src/types.ts`（收敛 `ValidationLayerResult` 为 `'passed' | 'failed' | 'not_run'` 并对齐 [validation-run.schema.json](../contracts/schemas/validation-run.schema.json)）、`src/persistence/repositories.ts` 验证与交付回执存储原语、`src/services/validation.ts` 与 `src/services/delivery.ts` 落实 [docs/contracts/research-loop.md §6.2.7 / §7.2 #11–#12 / §8 / §9](../docs/contracts/research-loop.md)，并由 `src/index.ts` 公开再导出：
+
+- `src/services/validation.ts`：
+  - `SemanticReviewProvider`（V2 语义复核可插拔适配入口；模型提供方产出 `method='human'` 一律拒绝 `model_cannot_claim_human_review`）；
+  - `evaluateReportValidation`：事务外执行 V0–V4 全分层校验（V0 身份/归属/授权/非删除/DAG 无环/关键问题未被降级；V1 锚点码点切片与 `quote_sha256` 重算、版本链、CitationManifest 与渲染引用编号一致；V2 复核 `input_hash` 校验、§9 冲突与 A10 范围检查、`reviewed` 政策关键结论人工复核硬门槛及可选语义复核；V3 逐问题 `critical_question_coverage`、关键缺口、未呈现冲突与 A12 独立来源链折叠；V4 磁盘产物存在性、SHA-256、防截断、零原始 HTML 与确定性重渲染核验），精确计算冻结的 9 键 `input_hashes` 与 8 级短路 `delivery_eligibility`（`not_run` 绝不标 `passed`、`reviewed` 绝不降级、`exploratory` 永不 `complete`）；
+  - `acceptReportValidateService`（`report.validate` T1 `async_accepted`，禁止切换弱政策）、`executeReportValidationOperation`（经 `SingleProcessRunner` 串联派发、预算、`RESULT_UNKNOWN → reconciling` 与 T2 原子落盘 `validation_run` / `validation_finding` 并回填 `report_revision`）与 `inspectValidationRunService`。
+- `src/services/delivery.ts`：
+  - `deliverReportService`（`report.deliver` T2 短事务，严格按 N02 §8.4 执行 12 步原子门禁：幂等重放实时复查权限与非删除状态、乐观修订与执行代次校验、9 键 `input_hashes` 精确比对防 `STALE_VALIDATION`、政策与人工复核二次核验、产物磁盘 SHA-256 与底层源非删除检查，同事务写入不可变 `delivery_receipt`、更新 `report_revision` 与 `task` 状态/控制修订并追加检查点；阶段稿不进 `Done`）；
+  - `inspectDeliveryReceiptService`、`listDeliveryReceiptsService` 与 `readDeliveredArtifactService`（交付后再次读取强制实时鉴权与非删除核查，并附客户端召回边界声明 `DELIVERY_RECALL_BOUNDARY_NOTICE`）。
+
+对应测试文件：`test/services-n06.test.ts`（覆盖 E03、E05-B、E08、E09/D09、E10、E11、A12、A16、N02 §9 冲突门禁、`RESULT_UNKNOWN` 与取消迟到提交防护）及 `test/index.test.ts` 导出校验。有限检索服务（N07）、OpenClaw 适配与 G1/G2 端到端验收（N08–N10）尚未实现。

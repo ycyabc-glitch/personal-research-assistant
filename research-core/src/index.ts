@@ -4,8 +4,9 @@
 // 操作账本与幂等层（P5 + N04 事务内原语）、N02 v1→v2 迁移与修订映射、
 // N03 授权上下文与研究对象持久化服务（tasks/evidence/snapshots）、
 // N04 异步操作编排、取消、预算与单进程恢复服务（operations/runner）、
-// 以及 N05 报告对象存储、受约束 Markdown 渲染与重启恢复查询服务（render/markdown、services/reports）。
-// 不含 OpenClaw 插件、验证与交付门禁服务 V0–V4（N06）与检索服务（N07）。
+// 以及 N05 报告对象存储、受约束 Markdown 渲染与重启恢复查询服务（render/markdown、services/reports）、
+// 以及 N06 V0–V4 分层验证、政策与复核适配入口及受控交付门禁服务（services/validation、services/delivery）。
+// 不含 OpenClaw 插件、有限检索服务（N07）与 G1/G2 端到端验收（N08–N10）。
 
 export * from './errors.ts';
 export * from './hash.ts';

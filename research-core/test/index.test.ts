@@ -103,6 +103,23 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
     'composeReportService',
     'renderReportArtifactService',
     'inspectReportRevisionService',
+    // N06 validation (V0-V4), review input_hash helpers & controlled delivery services
+    'computeEvidenceLinkReviewInputHash',
+    'computeClaimReviewInputHash',
+    'computeReportReviewInputHash',
+    'deriveValidationReviewLevel',
+    'collectValidationReviewRecords',
+    'computeValidationInputHashes',
+    'verifyHumanReviewForKeyClaims',
+    'determineDeliveryEligibility',
+    'evaluateReportValidation',
+    'acceptReportValidateService',
+    'executeReportValidationOperation',
+    'inspectValidationRunService',
+    'deliverReportService',
+    'inspectDeliveryReceiptService',
+    'listDeliveryReceiptsService',
+    'readDeliveredArtifactService',
   ];
   for (const name of expectedFunctions) {
     assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);
@@ -117,6 +134,7 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
   assert.equal(core.V2_REQUIRED_TRIGGERS.length, 10);
   assert.equal(typeof core.MARKDOWN_RENDERER_BUILD, 'string');
   assert.equal(core.CITATION_SECTION_HEADING, '## 引用清单');
+  assert.equal(typeof core.DELIVERY_RECALL_BOUNDARY_NOTICE, 'string');
 });
 
 test('N01 + E04 烟雾：经公共入口完成建库、迁移、幂等重放与同键冲突拒绝', async () => {
