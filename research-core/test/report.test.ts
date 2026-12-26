@@ -21,6 +21,7 @@ import {
   buildCitationManifest,
   composeReportRevision,
   validateReportTree,
+  validateReportTreeSchema,
   type ReportIndex,
 } from '../src/report.ts';
 
@@ -552,6 +553,202 @@ test('composeReportRevision：manifest 归属不一致 / 元数据缺失 → 拒
       }),
     'validation_policy_required',
   );
+});
+
+// ---------------------------------------------------------------------------
+// N05：validateReportTreeSchema、N02 §9.4 ConflictNode 双形态与 display_positions
+// ---------------------------------------------------------------------------
+
+test('N05：validateReportTreeSchema 严格执行 additionalProperties=false、非空 nodes 与唯一数组', () => {
+  const valid = validateReportTreeSchema({
+    schema_version: '1.0',
+    snapshot_id: 'snap_1',
+    nodes: [
+      { node_id: 'h1', type: 'heading', text: '标题' },
+      { node_id: 'c1', type: 'conflict', claim_revision_ids: ['cr_disp'], evidence_link_revision_ids: ['elr_s', 'elr_c'] },
+    ],
+  });
+  assert.equal(valid.nodes.length, 2);
+
+  // 拒绝未声明顶层字段
+  catchError(
+    () =>
+      validateReportTreeSchema({
+        schema_version: '1.0',
+        snapshot_id: 'snap_1',
+        nodes: [{ node_id: 'h1', type: 'heading', text: '标题' }],
+        extra: 1,
+      }),
+    'schema_validation_failed',
+  );
+  // 拒绝节点内未声明字段
+  catchError(
+    () =>
+      validateReportTreeSchema({
+        schema_version: '1.0',
+        snapshot_id: 'snap_1',
+        nodes: [{ node_id: 'h1', type: 'heading', text: '标题', claim_revision_id: 'cr_1' }],
+      }),
+    'schema_validation_failed',
+  );
+  // 拒绝空 nodes 数组
+  catchError(
+    () => validateReportTreeSchema({ schema_version: '1.0', snapshot_id: 'snap_1', nodes: [] }),
+    'schema_validation_failed',
+  );
+  // 拒绝重复的 evidence_link_revision_ids
+  catchError(
+    () =>
+      validateReportTreeSchema({
+        schema_version: '1.0',
+        snapshot_id: 'snap_1',
+        nodes: [
+          {
+            node_id: 'f1',
+            type: 'fact',
+            claim_revision_id: 'cr_1',
+            evidence_link_revision_ids: ['elr_1', 'elr_1'],
+          },
+        ],
+      }),
+    'schema_validation_failed',
+  );
+  // 拒绝未知 schema_version
+  catchError(
+    () =>
+      validateReportTreeSchema({
+        schema_version: '2.0',
+        snapshot_id: 'snap_1',
+        nodes: [{ node_id: 'h1', type: 'heading', text: '标题' }],
+      }),
+    'unsupported_schema_version',
+  );
+});
+
+test('N05 / N02 §9.4：ConflictNode 双形态——单 disputed 结论带 supports + contradicts 合法；缺任一方或非 disputed 拒绝', () => {
+  const disputedClaim = makeClaim('cr_disp', { epistemic_status: 'disputed' });
+  const supportedClaim = makeClaim('cr_sup', { epistemic_status: 'supported' });
+  const supLink: EvidenceLinkRevision = {
+    ...makeLink('elr_sup', 'cr_disp', ['anc_1']),
+    relation: 'supports',
+  };
+  const conLink: EvidenceLinkRevision = {
+    ...makeLink('elr_con', 'cr_disp', ['anc_3']),
+    relation: 'contradicts',
+  };
+  const supLinkOnSupported: EvidenceLinkRevision = {
+    ...makeLink('elr_sup_ok', 'cr_sup', ['anc_1']),
+    relation: 'supports',
+  };
+  const conLinkOnSupported: EvidenceLinkRevision = {
+    ...makeLink('elr_con_ok', 'cr_sup', ['anc_3']),
+    relation: 'contradicts',
+  };
+
+  const base = makeIndex();
+  const index: ReportIndex = {
+    ...base,
+    claims_by_id: new Map([
+      ...base.claims_by_id,
+      ['cr_disp', disputedClaim],
+      ['cr_sup', supportedClaim],
+    ]),
+    evidence_links_by_id: new Map([
+      ...base.evidence_links_by_id,
+      ['elr_sup', supLink],
+      ['elr_con', conLink],
+      ['elr_sup_ok', supLinkOnSupported],
+      ['elr_con_ok', conLinkOnSupported],
+    ]),
+  };
+  const snap = makeSealedSnapshot({
+    claim_revision_ids: ['cr_1', 'cr_2', 'cr_inf', 'cr_disp', 'cr_sup'],
+    evidence_link_revision_ids: ['elr_1', 'elr_2', 'elr_3', 'elr_sup', 'elr_con', 'elr_sup_ok', 'elr_con_ok'],
+  });
+
+  // 形态 2 合法：1 条 disputed 结论 + 至少 1 supports + 至少 1 contradicts。
+  const okFindings = validateReportTree(
+    makeTree([
+      {
+        node_id: 'n_conf_ok',
+        type: 'conflict',
+        claim_revision_ids: ['cr_disp'],
+        evidence_link_revision_ids: ['elr_sup', 'elr_con'],
+      },
+    ]),
+    snap,
+    index,
+  );
+  assert.deepEqual(okFindings, []);
+
+  // 形态 2 非法（缺少 contradicts）：CONFLICT_INVALID。
+  const missingContradicts = validateReportTree(
+    makeTree([
+      {
+        node_id: 'n_conf_no_con',
+        type: 'conflict',
+        claim_revision_ids: ['cr_disp'],
+        evidence_link_revision_ids: ['elr_sup'],
+      },
+    ]),
+    snap,
+    index,
+  );
+  const f1 = findCode(missingContradicts, 'CONFLICT_INVALID');
+  assert.equal(f1.layer, 'V2');
+  assert.equal(f1.repair_action, 'show_conflict');
+
+  // 形态 2 非法（结论非 disputed，即使同时有 supports + contradicts）：CONFLICT_INVALID。
+  const notDisputed = validateReportTree(
+    makeTree([
+      {
+        node_id: 'n_conf_not_disp',
+        type: 'conflict',
+        claim_revision_ids: ['cr_sup'],
+        evidence_link_revision_ids: ['elr_sup_ok', 'elr_con_ok'],
+      },
+    ]),
+    snap,
+    index,
+  );
+  findCode(notDisputed, 'CONFLICT_INVALID');
+});
+
+test('N05：table 单元引用未声明列 key → TABLE_COLUMN_INVALID；CitationManifest 确定性记录 display_positions', () => {
+  const badCellCol = validateReportTree(
+    makeTree([
+      {
+        node_id: 't_bad',
+        type: 'table',
+        columns: [{ key: 'metric', label: '指标' }],
+        rows: [[{ key: 'undeclared_col', value: 'x' }]],
+      },
+    ]),
+    makeSealedSnapshot(),
+    makeIndex(),
+  );
+  const colFinding = findCode(badCellCol, 'TABLE_COLUMN_INVALID');
+  assert.equal(colFinding.layer, 'V0');
+  assert.equal(colFinding.repair_action, 'rerender');
+
+  const manifest = buildCitationManifest(
+    makeTree([
+      { node_id: 'f1', type: 'fact', claim_revision_id: 'cr_1', evidence_link_revision_ids: ['elr_1'] },
+      {
+        node_id: 't1',
+        type: 'table',
+        columns: [{ key: 'metric', label: '指标' }],
+        rows: [[{ key: 'metric', value: '本地', claim_revision_id: 'cr_1', evidence_link_revision_ids: ['elr_3'] }]],
+      },
+    ]),
+    'rr_pos',
+    makeIndex(),
+  );
+  assert.equal(manifest.entries.length, 1);
+  assert.deepEqual(manifest.entries[0].display_positions, [
+    { node_id: 'f1', anchor_label: '[1]' },
+    { node_id: 't1', anchor_label: '[1] (row 0, col metric)' },
+  ]);
 });
 
 // ---------------------------------------------------------------------------

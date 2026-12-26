@@ -91,6 +91,18 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
     'resumeResearchTaskService',
     'inspectTaskRecoveryMaterials',
     'SingleProcessRunner',
+    // N05 report schema, constrained markdown renderer & report storage/recovery services
+    'validateReportTreeSchema',
+    'escapeMarkdownText',
+    'escapeMarkdownInline',
+    'renderReportTreeToMarkdown',
+    'splitMarkdownBodyAndFootnotes',
+    'extractUnescapedCitationNumbers',
+    'detectRawHtmlInMarkdown',
+    'verifyRenderedMarkdownArtifact',
+    'composeReportService',
+    'renderReportArtifactService',
+    'inspectReportRevisionService',
   ];
   for (const name of expectedFunctions) {
     assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);
@@ -103,6 +115,8 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
   assert.equal(core.V2_REQUIRED_TABLES.length, 9);
   assert.equal(core.V2_REQUIRED_INDEXES.length, 6);
   assert.equal(core.V2_REQUIRED_TRIGGERS.length, 10);
+  assert.equal(typeof core.MARKDOWN_RENDERER_BUILD, 'string');
+  assert.equal(core.CITATION_SECTION_HEADING, '## 引用清单');
 });
 
 test('N01 + E04 烟雾：经公共入口完成建库、迁移、幂等重放与同键冲突拒绝', async () => {

@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块。详见下文各节。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目与版本链约束分别在 P2 组合键/外键及快照纯逻辑中检查。完整访问授权、验证服务与证据逻辑的持久化接线尚未完成，不能由单个锚点检查推断整个服务已验证。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N05 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染。详见下文各节。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N05）中共同执行。完整 V0–V4 验证服务与交付门禁（N06）尚未实现，不能由单点检查推断完整验证闭环已验收。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块没有模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；OpenClaw 插件、完整 V0–V4 验证服务、检索服务和任务执行器尚未实现。
+- 当前模块没有模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；OpenClaw 插件、完整 V0–V4 验证与交付服务（N06）、有限检索服务（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -121,16 +121,14 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `evidence.ts`：结论修订 append 语义（修改措辞/范围/类型必须新修订，复核不继承，A14）、证据关系登记（模型不能把复核方式填成人工，§8.2）、epistemic_status/freshness_status 判定表（§4.3）、来源链独立计数（A12）。
 - `dependencies.ts`：推断依赖写入校验与环检测（A13）、影响传播收集（§4.4）。
 - `snapshot.ts`：快照封存（全链完整性核对 → 确定性 manifest hash）、撤销（§5.1）。
-- `report.ts`：报告树结构校验（产出 ValidationFinding）、引用清单确定性编号、报告修订组装（tree_hash / citation_manifest_hash；§6.1/§6.2）。
+- `report.ts`：`validateReportTreeSchema`（按 [report-tree.schema.json](../contracts/schemas/report-tree.schema.json) 执行 `additionalProperties: false` 运行时结构校验）、`validateReportTree`（产出 ValidationFinding，含 N02 §9.4 `ConflictNode` 双形态与未声明表格列 `TABLE_COLUMN_INVALID` 检查）、`buildCitationManifest`（引用清单确定性编号与 `display_positions`）、`composeReportRevision`（tree_hash / citation_manifest_hash；§6.1/§6.2）。
 
 对应测试文件：test/canonical.test.ts、evidence.test.ts、dependencies.test.ts、snapshot.test.ts、report.test.ts。测试通过情况以实际执行记录为准。
 
-### 待契约确认的口径（实现已在代码注释标注）
+### 口径收敛与仍待冻结项（实现已在代码注释标注）
 
-- §4.3“重大未处理冲突”：当前以“存在 judgement='rejected' 的反驳复核”为已处理，否则 disputed。
-- 依赖完整的 inference 直接判 derived，不叠加矛盾判定。
-- 只有反驳、无通过支持 → insufficient。
-- ClaimScope 结构未冻结：版本排除用 `exclude_version:<label>` 条件约定；时间区间比较待 scope 结构化。
+- §4.3 重大未处理冲突判定、`inference` 直接反驳判定与 `ConflictNode` 双形态已在 [docs/contracts/research-loop.md §9](../docs/contracts/research-loop.md#9-重大未处理冲突判定契约n02-冻结) 冻结，并于 N03（`evidence.ts`）与 N05（`report.ts`）落地收敛；仅反驳、无通过支持仍维持 `insufficient`。
+- ClaimScope 结构尚未完全冻结：版本排除沿用 `exclude_version:<label>` 条件约定；时间区间比较待 scope 进一步结构化。
 - table 单元以“声明 evidence_link_revision_ids”作为承载事实的结构标志（§6.1 单元类型系统未冻结）。
 
 ## 操作记录与幂等层（P5，基础模块）
@@ -182,4 +180,14 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `src/services/operations.ts`：`inspectOperationService`（`operation.inspect`，如实返回六值状态与最新尝试摘要）、`acceptAsyncTaskOperation`（通用 T1 受理与重放鉴权）、`acceptSourceIngestService`（`source.ingest` T1，禁止任意本地路径与 `file://`）、`pauseResearchTaskService`、`cancelResearchTaskService`（`research.cancel`，原子递增 `control_revision` 与受影响操作 `lease_generation` 并保留已派发外部尝试的 `held_unknown` 占用）与 `resumeResearchTaskService`（`research.resume`，严格按 §4 判定外部结果未知与预算/墙钟条件）。
 - `src/services/runner.ts`：`SingleProcessRunner` 基于独占锁文件与 OS 进程存活校验（绝不仅凭超时抢占）提供单进程调度权，串联 `claimAndMarkDispatched`（短事务登记 `operation_attempt`、预留预算与 `dispatched_at`；超预算或超墙钟截止时间原子暂停并抛 `BUDGET_EXHAUSTED`）、事务外执行与 `attachAttemptResultObject`、`markAttemptReconciling`（`RESULT_UNKNOWN` → `reconciling` + `held_unknown`）、`commitOperationResult`（T2 短事务原子校验 `policy_epoch` / `grants` / `lease_generation` / `spec_revision` / `control_revision` 并同事务落盘业务结果与检查点）、`reconcileOperationAttempt`（A24 唯一核对出口及已取消任务事后预算结算）、`recoverTaskOnRestart`（幂等重启判定）与 `executeSourceIngestOperation`（完整异步资料摄入流水线）。
 
-对应测试文件：`test/services-n03.test.ts`、`test/services-n04.test.ts`（含 E04、E05-A/E05-B 真实子进程退出恢复、E06、E07、E12 与单进程锁排他）、`test/operations.test.ts` 新增 v2 用例及 `test/evidence.test.ts` 新增 §9 用例。报告保存与渲染（N05）、V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
+对应测试文件：`test/services-n03.test.ts`、`test/services-n04.test.ts`（含 E04、E05-A/E05-B 真实子进程退出恢复、E06、E07、E12 与单进程锁排他）、`test/operations.test.ts` 新增 v2 用例及 `test/evidence.test.ts` 新增 §9 用例。
+
+## 报告保存与受约束渲染（N05）
+
+`src/report.ts`（N05 增强）、`src/render/markdown.ts`（`src/render/index.ts`）、`src/persistence/repositories.ts` 报告存储原语与 `src/services/reports.ts` 落实 [docs/contracts/research-loop.md §6.2.6 / §7.2 #10 / §9.4](../docs/contracts/research-loop.md) 与 [docs/contracts/report-nodes.md](../docs/contracts/report-nodes.md)，并由 `src/index.ts` 公开再导出：
+
+- `src/report.ts`：新增 `validateReportTreeSchema` 严格运行时 Schema 校验；`validateReportTree` 对齐 N02 §9.4 `ConflictNode` 双形态（≥2 条不同结论，或 1 条 `disputed` 结论同时含 `supports` 与 `contradicts` 链接）及未声明表格列检查（`TABLE_COLUMN_INVALID`）；`buildCitationManifest` 确定性记录 `display_positions`。
+- `src/render/markdown.ts`：纯函数受约束确定性 Markdown 渲染器（`renderReportTreeToMarkdown`、`MARKDOWN_RENDERER_BUILD`、`CITATION_SECTION_HEADING`）仅依据已登记结论/锚点/依赖/缺口渲染（含 `AnchorLocator` 三型定位、`ClaimScope` 适用范围与冲突节点独立来源链统计），对 HTML 与 Markdown 控制符（含 `[N]` 与 `|`）做安全转义；`verifyRenderedMarkdownArtifact` / `detectRawHtmlInMarkdown` / `extractUnescapedCitationNumbers` 核验防截断、零原始 HTML 与正文/引用清单编号精确一致（E11）。
+- `src/services/reports.ts`：`composeReportService`（`report.compose`，要求 `sealed` 快照、实时 `policy_epoch`、任务规格修订与模板一致，事务外将 ReportTree / CitationManifest / 可选 Markdown 字节写入不可变 `content_object`，单短事务落盘 `report_revision(delivery_status='draft')`、`report_payload`、`citation_manifest_entry` 与检查点）；`renderReportArtifactService`（写一次 `artifact_object_id` 挂接与确定性重渲染核验，字节或构建不同禁止原地覆盖）；`inspectReportRevisionService`（重启后复查实时权限/撤权/删除与磁盘 SHA-256、可选确定性重渲染比对，缺失 `report_payload` 时显式拒绝 `missing_recovery_material`）。
+
+对应测试文件：`test/services-n05.test.ts`（覆盖 E02、E08、E09/D09、E11、纯渲染器空引用边界与 E14 缺失恢复材料）、`test/report.test.ts` 新增 N05 用例及 `test/index.test.ts` 导出校验。V0–V4 验证与交付（N06）、有限检索（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
