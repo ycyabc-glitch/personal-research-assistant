@@ -14,14 +14,18 @@ import type {
 } from '../snapshot.ts';
 import type {
   AnchorLocator,
+  CitationEntry,
   ClaimDependency,
   ClaimRevision,
   ClaimScope,
+  DeliveryStatus,
   EvidenceAnchor,
   EvidenceLinkRevision,
   OperationStatus,
   QualityFlag,
+  ReportRevision,
   ResearchSnapshot,
+  ReviewLevel,
   ReviewRecord,
 } from '../types.ts';
 
@@ -1938,4 +1942,270 @@ export function updateOperationAttemptRow(
         SET ${setClauses.join(', ')}
       WHERE project_id = ? AND operation_id = ? AND attempt = ?`,
   ).run(...params);
+}
+
+// ---------------------------------------------------------------------------
+// N05：report_revision / report_payload / citation_manifest_entry / 来源版本元数据
+// ---------------------------------------------------------------------------
+
+export interface ReportPayloadRow {
+  project_id: string;
+  report_revision_id: string;
+  tree_object_id: string;
+  citation_object_id: string;
+  artifact_object_id: string | null;
+  renderer_build: string | null;
+  created_at: string;
+  artifact_attached_at: string | null;
+}
+
+export interface SourceVersionMetadataRow {
+  source_version_id: string;
+  source_id: string;
+  object_id: string;
+  object_state: 'temporary' | 'visible' | 'deleted';
+  canonical_uri: string;
+  version_label: string;
+}
+
+export function loadSourceVersionMetadataMap(
+  db: DatabaseSync,
+  projectId: string,
+  sourceVersionIds: readonly string[],
+): Map<string, SourceVersionMetadataRow> {
+  const map = new Map<string, SourceVersionMetadataRow>();
+  if (sourceVersionIds.length === 0) {
+    return map;
+  }
+  const ph = sourceVersionIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT sv.source_version_id, sv.source_id, sv.object_id, co.object_state,
+              s.canonical_uri, sv.version_label
+         FROM source_version sv
+         JOIN source s
+           ON s.project_id = sv.project_id AND s.source_id = sv.source_id
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE sv.project_id = ? AND sv.source_version_id IN (${ph})`,
+    )
+    .all(projectId, ...sourceVersionIds) as unknown as Array<{
+    source_version_id: string;
+    source_id: string;
+    object_id: string;
+    object_state: string;
+    canonical_uri: string;
+    version_label: string;
+  }>;
+  for (const row of rows) {
+    map.set(row.source_version_id, {
+      source_version_id: row.source_version_id,
+      source_id: row.source_id,
+      object_id: row.object_id,
+      object_state: row.object_state as 'temporary' | 'visible' | 'deleted',
+      canonical_uri: row.canonical_uri,
+      version_label: row.version_label,
+    });
+  }
+  return map;
+}
+
+export function insertReportRevisionRow(db: DatabaseSync, revision: ReportRevision): void {
+  db.prepare(
+    `INSERT INTO report_revision (
+       project_id, report_revision_id, snapshot_id, tree_hash, citation_manifest_hash,
+       artifact_hash, validation_policy_id, validation_run_id, delivery_status, review_level
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    revision.project_id,
+    revision.report_revision_id,
+    revision.snapshot_id,
+    revision.tree_hash,
+    revision.citation_manifest_hash,
+    revision.artifact_hash ?? null,
+    revision.validation_policy_id,
+    revision.validation_run_id ?? null,
+    revision.delivery_status,
+    revision.review_level,
+  );
+}
+
+interface RawReportRevisionRow {
+  project_id: string;
+  report_revision_id: string;
+  snapshot_id: string;
+  tree_hash: string;
+  citation_manifest_hash: string;
+  artifact_hash: string | null;
+  validation_policy_id: string;
+  validation_run_id: string | null;
+  delivery_status: string;
+  review_level: string;
+}
+
+function mapReportRevisionRow(row: RawReportRevisionRow): ReportRevision {
+  return {
+    report_revision_id: row.report_revision_id,
+    project_id: row.project_id,
+    snapshot_id: row.snapshot_id,
+    tree_hash: row.tree_hash,
+    citation_manifest_hash: row.citation_manifest_hash,
+    ...(row.artifact_hash !== null ? { artifact_hash: row.artifact_hash } : {}),
+    validation_policy_id: row.validation_policy_id,
+    ...(row.validation_run_id !== null ? { validation_run_id: row.validation_run_id } : {}),
+    delivery_status: row.delivery_status as DeliveryStatus,
+    review_level: row.review_level as ReviewLevel,
+  };
+}
+
+export function loadReportRevisionRow(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+): ReportRevision | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, report_revision_id, snapshot_id, tree_hash, citation_manifest_hash,
+              artifact_hash, validation_policy_id, validation_run_id, delivery_status, review_level
+         FROM report_revision
+        WHERE project_id = ? AND report_revision_id = ?`,
+    )
+    .get(projectId, reportRevisionId) as RawReportRevisionRow | undefined;
+  return row ? mapReportRevisionRow(row) : undefined;
+}
+
+export function listReportRevisionsBySnapshot(
+  db: DatabaseSync,
+  projectId: string,
+  snapshotId: string,
+): ReportRevision[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, report_revision_id, snapshot_id, tree_hash, citation_manifest_hash,
+              artifact_hash, validation_policy_id, validation_run_id, delivery_status, review_level
+         FROM report_revision
+        WHERE project_id = ? AND snapshot_id = ?
+        ORDER BY report_revision_id ASC`,
+    )
+    .all(projectId, snapshotId) as unknown as RawReportRevisionRow[];
+  return rows.map(mapReportRevisionRow);
+}
+
+export function insertReportPayloadRow(db: DatabaseSync, row: ReportPayloadRow): void {
+  db.prepare(
+    `INSERT INTO report_payload (
+       project_id, report_revision_id, tree_object_id, citation_object_id,
+       artifact_object_id, renderer_build, created_at, artifact_attached_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.report_revision_id,
+    row.tree_object_id,
+    row.citation_object_id,
+    row.artifact_object_id,
+    row.renderer_build,
+    row.created_at,
+    row.artifact_attached_at,
+  );
+}
+
+export function loadReportPayloadRow(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+): ReportPayloadRow | undefined {
+  return db
+    .prepare(
+      `SELECT project_id, report_revision_id, tree_object_id, citation_object_id,
+              artifact_object_id, renderer_build, created_at, artifact_attached_at
+         FROM report_payload
+        WHERE project_id = ? AND report_revision_id = ?`,
+    )
+    .get(projectId, reportRevisionId) as ReportPayloadRow | undefined;
+}
+
+/**
+ * 写一次挂接渲染产物到未挂接产物的 report_payload 与 report_revision.artifact_hash（N02 §6.2.6）。
+ * 若 report_payload.artifact_object_id 已非空，数据库触发器 trg_report_payload_artifact_write_once 亦会硬拒绝。
+ */
+export function attachReportArtifactInTx(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+  input: {
+    artifact_object_id: string;
+    artifact_hash: string;
+    renderer_build: string;
+    artifact_attached_at: string;
+  },
+): void {
+  db.prepare(
+    `UPDATE report_payload
+        SET artifact_object_id = ?, renderer_build = ?, artifact_attached_at = ?
+      WHERE project_id = ? AND report_revision_id = ?`,
+  ).run(
+    input.artifact_object_id,
+    input.renderer_build,
+    input.artifact_attached_at,
+    projectId,
+    reportRevisionId,
+  );
+  db.prepare(
+    `UPDATE report_revision
+        SET artifact_hash = ?
+      WHERE project_id = ? AND report_revision_id = ?`,
+  ).run(input.artifact_hash, projectId, reportRevisionId);
+}
+
+export function insertCitationManifestEntriesInTx(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+  entries: readonly CitationEntry[],
+): void {
+  const stmt = db.prepare(
+    `INSERT INTO citation_manifest_entry (
+       project_id, report_revision_id, number, claim_revision_id,
+       evidence_link_revision_ids, anchor_ids, source_version_ids
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const entry of entries) {
+    stmt.run(
+      projectId,
+      reportRevisionId,
+      entry.number,
+      entry.claim_revision_id,
+      canonicalJsonStringify(entry.evidence_link_revision_ids),
+      canonicalJsonStringify(entry.anchor_ids),
+      canonicalJsonStringify(entry.source_version_ids),
+    );
+  }
+}
+
+export function loadCitationManifestEntries(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+): CitationEntry[] {
+  const rows = db
+    .prepare(
+      `SELECT number, claim_revision_id, evidence_link_revision_ids, anchor_ids, source_version_ids
+         FROM citation_manifest_entry
+        WHERE project_id = ? AND report_revision_id = ?
+        ORDER BY number ASC`,
+    )
+    .all(projectId, reportRevisionId) as unknown as Array<{
+    number: number | bigint;
+    claim_revision_id: string;
+    evidence_link_revision_ids: string;
+    anchor_ids: string;
+    source_version_ids: string;
+  }>;
+  return rows.map((row) => ({
+    number: Number(row.number),
+    claim_revision_id: row.claim_revision_id,
+    evidence_link_revision_ids: JSON.parse(row.evidence_link_revision_ids) as string[],
+    anchor_ids: JSON.parse(row.anchor_ids) as string[],
+    source_version_ids: JSON.parse(row.source_version_ids) as string[],
+  }));
 }

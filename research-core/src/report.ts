@@ -24,6 +24,7 @@ import { ResearchCoreError, VALIDATION_BLOCKED } from './errors.ts';
 import type {
   ClaimDependency,
   ClaimRevision,
+  CitationDisplayPosition,
   CitationEntry,
   CitationManifest,
   EvidenceAnchor,
@@ -33,9 +34,330 @@ import type {
   ReportTree,
   ResearchSnapshot,
   ReviewLevel,
+  TableCell,
+  TableColumn,
   ValidationFinding,
 } from './types.ts';
 import { stableHash } from './canonical.ts';
+
+// ---------------------------------------------------------------------------
+// ReportTree 严格运行时 Schema 校验（contracts/schemas/report-tree.schema.json）
+// ---------------------------------------------------------------------------
+
+function assertPlainJsonObject(
+  value: unknown,
+  allowedKeys: readonly string[],
+  contextName: string,
+): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `${contextName} 必须是普通 JSON 对象`, {
+      details: { reason: 'schema_validation_failed', context: contextName },
+    });
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `${contextName} 必须是普通 JSON 对象`, {
+      details: { reason: 'schema_validation_failed', context: contextName },
+    });
+  }
+  const rec = value as Record<string, unknown>;
+  const allowed = new Set<string>(allowedKeys);
+  for (const key of Object.keys(rec)) {
+    if (!allowed.has(key)) {
+      throw new ResearchCoreError(
+        VALIDATION_BLOCKED,
+        `${contextName} 包含未声明字段 '${key}'（additionalProperties: false）`,
+        {
+          details: { reason: 'schema_validation_failed', context: contextName, field: key },
+        },
+      );
+    }
+  }
+  return rec;
+}
+
+function assertNonEmptyStringField(
+  value: unknown,
+  field: string,
+  contextName: string,
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, `${contextName}.${field} 必须是非空字符串`, {
+      details: { reason: 'schema_validation_failed', context: contextName, field },
+    });
+  }
+  return value;
+}
+
+function assertUniqueNonEmptyStringArrayField(
+  value: unknown,
+  field: string,
+  contextName: string,
+  minItems: number,
+): string[] {
+  if (!Array.isArray(value) || value.length < minItems) {
+    throw new ResearchCoreError(
+      VALIDATION_BLOCKED,
+      `${contextName}.${field} 必须是至少含 ${minItems} 项的非空字符串数组`,
+      {
+        details: { reason: 'schema_validation_failed', context: contextName, field },
+      },
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.length === 0) {
+      throw new ResearchCoreError(
+        VALIDATION_BLOCKED,
+        `${contextName}.${field} 仅允许非空字符串`,
+        {
+          details: { reason: 'schema_validation_failed', context: contextName, field },
+        },
+      );
+    }
+    if (seen.has(item)) {
+      throw new ResearchCoreError(VALIDATION_BLOCKED, `${contextName}.${field} 不允许重复项`, {
+        details: { reason: 'schema_validation_failed', context: contextName, field },
+      });
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * 严格按 contracts/schemas/report-tree.schema.json 校验 ReportTree 运行时结构
+ * （additionalProperties: false、nodes.minItems=1、8 类节点白名单与唯一字符串数组）。
+ * 返回规范化拷贝（不修改入参）；任一结构错误抛 VALIDATION_BLOCKED(schema_validation_failed)。
+ */
+export function validateReportTreeSchema(raw: unknown): ReportTree {
+  const root = assertPlainJsonObject(raw, ['schema_version', 'snapshot_id', 'nodes'], 'report_tree');
+  if (root.schema_version !== '1.0') {
+    throw new ResearchCoreError(
+      VALIDATION_BLOCKED,
+      `不支持的 report_tree.schema_version：${String(root.schema_version)}`,
+      {
+        details: { reason: 'unsupported_schema_version', schema_version: root.schema_version },
+      },
+    );
+  }
+  const snapshotId = assertNonEmptyStringField(root.snapshot_id, 'snapshot_id', 'report_tree');
+  if (!Array.isArray(root.nodes) || root.nodes.length === 0) {
+    throw new ResearchCoreError(VALIDATION_BLOCKED, 'report_tree.nodes 必须是非空数组', {
+      details: { reason: 'schema_validation_failed', context: 'report_tree', field: 'nodes' },
+    });
+  }
+
+  const nodes: ReportNode[] = [];
+  for (let i = 0; i < root.nodes.length; i += 1) {
+    const rawNode = root.nodes[i];
+    const ctx = `report_tree.nodes[${i}]`;
+    if (rawNode === null || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
+      throw new ResearchCoreError(VALIDATION_BLOCKED, `${ctx} 必须是普通 JSON 对象`, {
+        details: { reason: 'schema_validation_failed', context: ctx },
+      });
+    }
+    const type = (rawNode as Record<string, unknown>).type;
+    switch (type) {
+      case 'heading': {
+        const rec = assertPlainJsonObject(rawNode, ['node_id', 'type', 'text'], ctx);
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'heading',
+          text: assertNonEmptyStringField(rec.text, 'text', ctx),
+        });
+        break;
+      }
+      case 'connective': {
+        const rec = assertPlainJsonObject(rawNode, ['node_id', 'type', 'text'], ctx);
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'connective',
+          text: assertNonEmptyStringField(rec.text, 'text', ctx),
+        });
+        break;
+      }
+      case 'fact': {
+        const rec = assertPlainJsonObject(
+          rawNode,
+          ['node_id', 'type', 'claim_revision_id', 'evidence_link_revision_ids'],
+          ctx,
+        );
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'fact',
+          claim_revision_id: assertNonEmptyStringField(rec.claim_revision_id, 'claim_revision_id', ctx),
+          evidence_link_revision_ids: assertUniqueNonEmptyStringArrayField(
+            rec.evidence_link_revision_ids,
+            'evidence_link_revision_ids',
+            ctx,
+            1,
+          ),
+        });
+        break;
+      }
+      case 'inference': {
+        const rec = assertPlainJsonObject(
+          rawNode,
+          ['node_id', 'type', 'claim_revision_id', 'dependency_ids'],
+          ctx,
+        );
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'inference',
+          claim_revision_id: assertNonEmptyStringField(rec.claim_revision_id, 'claim_revision_id', ctx),
+          dependency_ids: assertUniqueNonEmptyStringArrayField(
+            rec.dependency_ids,
+            'dependency_ids',
+            ctx,
+            1,
+          ),
+        });
+        break;
+      }
+      case 'recommendation': {
+        const rec = assertPlainJsonObject(rawNode, ['node_id', 'type', 'claim_revision_id'], ctx);
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'recommendation',
+          claim_revision_id: assertNonEmptyStringField(rec.claim_revision_id, 'claim_revision_id', ctx),
+        });
+        break;
+      }
+      case 'conflict': {
+        const rec = assertPlainJsonObject(
+          rawNode,
+          ['node_id', 'type', 'claim_revision_ids', 'evidence_link_revision_ids'],
+          ctx,
+        );
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'conflict',
+          claim_revision_ids: assertUniqueNonEmptyStringArrayField(
+            rec.claim_revision_ids,
+            'claim_revision_ids',
+            ctx,
+            1,
+          ),
+          evidence_link_revision_ids: assertUniqueNonEmptyStringArrayField(
+            rec.evidence_link_revision_ids,
+            'evidence_link_revision_ids',
+            ctx,
+            1,
+          ),
+        });
+        break;
+      }
+      case 'gap': {
+        const rec = assertPlainJsonObject(rawNode, ['node_id', 'type', 'question_id', 'reason'], ctx);
+        nodes.push({
+          node_id: assertNonEmptyStringField(rec.node_id, 'node_id', ctx),
+          type: 'gap',
+          question_id: assertNonEmptyStringField(rec.question_id, 'question_id', ctx),
+          reason: assertNonEmptyStringField(rec.reason, 'reason', ctx),
+        });
+        break;
+      }
+      case 'table': {
+        const rec = assertPlainJsonObject(
+          rawNode,
+          ['node_id', 'type', 'caption', 'columns', 'rows'],
+          ctx,
+        );
+        const nodeId = assertNonEmptyStringField(rec.node_id, 'node_id', ctx);
+        const caption =
+          rec.caption !== undefined
+            ? assertNonEmptyStringField(rec.caption, 'caption', ctx)
+            : undefined;
+        if (!Array.isArray(rec.columns) || rec.columns.length === 0) {
+          throw new ResearchCoreError(VALIDATION_BLOCKED, `${ctx}.columns 必须是非空数组`, {
+            details: { reason: 'schema_validation_failed', context: ctx, field: 'columns' },
+          });
+        }
+        const columns: TableColumn[] = rec.columns.map((rawCol, cIdx) => {
+          const colCtx = `${ctx}.columns[${cIdx}]`;
+          const colRec = assertPlainJsonObject(rawCol, ['key', 'label', 'unit'], colCtx);
+          return {
+            key: assertNonEmptyStringField(colRec.key, 'key', colCtx),
+            label: assertNonEmptyStringField(colRec.label, 'label', colCtx),
+            ...(colRec.unit !== undefined
+              ? { unit: assertNonEmptyStringField(colRec.unit, 'unit', colCtx) }
+              : {}),
+          };
+        });
+        if (!Array.isArray(rec.rows)) {
+          throw new ResearchCoreError(VALIDATION_BLOCKED, `${ctx}.rows 必须是数组`, {
+            details: { reason: 'schema_validation_failed', context: ctx, field: 'rows' },
+          });
+        }
+        const rows: TableCell[][] = rec.rows.map((rawRow, rIdx) => {
+          const rowCtx = `${ctx}.rows[${rIdx}]`;
+          if (!Array.isArray(rawRow)) {
+            throw new ResearchCoreError(VALIDATION_BLOCKED, `${rowCtx} 必须是单元格数组`, {
+              details: { reason: 'schema_validation_failed', context: rowCtx },
+            });
+          }
+          return rawRow.map((rawCell, cellIdx) => {
+            const cellCtx = `${rowCtx}[${cellIdx}]`;
+            const cellRec = assertPlainJsonObject(
+              rawCell,
+              ['key', 'value', 'claim_revision_id', 'evidence_link_revision_ids'],
+              cellCtx,
+            );
+            const key = assertNonEmptyStringField(cellRec.key, 'key', cellCtx);
+            if (typeof cellRec.value !== 'string') {
+              throw new ResearchCoreError(VALIDATION_BLOCKED, `${cellCtx}.value 必须是字符串`, {
+                details: { reason: 'schema_validation_failed', context: cellCtx, field: 'value' },
+              });
+            }
+            const claimRevisionId =
+              cellRec.claim_revision_id !== undefined
+                ? assertNonEmptyStringField(cellRec.claim_revision_id, 'claim_revision_id', cellCtx)
+                : undefined;
+            const evidenceLinkIds =
+              cellRec.evidence_link_revision_ids !== undefined
+                ? assertUniqueNonEmptyStringArrayField(
+                    cellRec.evidence_link_revision_ids,
+                    'evidence_link_revision_ids',
+                    cellCtx,
+                    0,
+                  )
+                : undefined;
+            return {
+              key,
+              value: cellRec.value,
+              ...(claimRevisionId !== undefined ? { claim_revision_id: claimRevisionId } : {}),
+              ...(evidenceLinkIds !== undefined
+                ? { evidence_link_revision_ids: evidenceLinkIds }
+                : {}),
+            };
+          });
+        });
+        nodes.push({
+          node_id: nodeId,
+          type: 'table',
+          ...(caption !== undefined ? { caption } : {}),
+          columns,
+          rows,
+        });
+        break;
+      }
+      default: {
+        throw new ResearchCoreError(VALIDATION_BLOCKED, `${ctx}.type 不在允许的 8 类节点枚举内`, {
+          details: { reason: 'schema_validation_failed', context: ctx, field: 'type' },
+        });
+      }
+    }
+  }
+
+  return {
+    schema_version: '1.0',
+    snapshot_id: snapshotId,
+    nodes,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // 验证索引（由调用方从存储层/sealed 快照构建；结构与 SnapshotRegistry 的对应子集兼容）
@@ -119,33 +441,24 @@ function requireClaimReference(
 }
 
 /**
- * 校验报告树（§6.1 / §6.3 V0-V1 / report-nodes.md §1）。
+ * 校验报告树（§6.1 / §6.3 V0-V1 / report-nodes.md §1 / N02 §9.4 ConflictNode 双形态）。
  * 运行前提（不满足抛 VALIDATION_BLOCKED）：
  *   - snapshot.state === 'sealed'（reason='snapshot_not_sealed'，D06：报告绑定 sealed 快照）；
  *   - tree.snapshot_id === snapshot.snapshot_id（reason='snapshot_id_mismatch'）；
  *   - tree.schema_version === '1.0'（reason='unsupported_schema_version'）。
  * 逐节点检查（产出 findings，全部 severity='blocks_delivery'）：
  *   - node_id 唯一（DUPLICATE_NODE_ID，V0/rerender）；
- *   - fact：claim_revision_id ∈ 快照结论（INVALID_NODE_REF，V0/revise_claim）；
- *     evidence_link_revision_ids 非空、存在且属于该 claim（MISSING_CLAIM_LINK，V1/add_evidence）；
- *   - inference：claim_revision_id ∈ 快照；dependency_ids 存在且依赖的 child 端为该 claim
- *     （依赖方向按 §4.4：parent=前提、child=下游推断；任务书中"parent 为该 claim"按此语义
- *     落为"依赖的 child 为该 claim"——推断节点引用的前提依赖应指向推断本身；
- *     id 不存在 → DANGLING_DEPENDENCY/V0/rerender，child 不匹配或无依赖 → DANGLING_DEPENDENCY/V0/revise_claim）；
- *   - recommendation：claim_revision_id ∈ 快照（INVALID_NODE_REF）。目标/权衡说明
- *     （§4.2）在 ReportNode 类型中无结构化字段，属正文语义层（V2），此处不检查；
- *   - conflict：至少两个不同 claim（CONFLICT_INVALID，V2/show_conflict）；
- *     引用的结论存在（INVALID_NODE_REF）；evidence links 存在且属于所列结论
- *     （MISSING_CLAIM_LINK，V1/add_evidence）；
- *   - gap：question_id ∈ 快照 question_ids（GAP_INVALID，V0/mark_gap）且 reason 非空
- *     （GAP_INVALID，V3/mark_gap）；
- *   - table：列 key 唯一（TABLE_COLUMN_INVALID，V0/rerender）；承载事实的单元必须绑定
- *     结论修订：单元声明了 evidence_link_revision_ids 却没有 claim_revision_id →
- *     TABLE_CELL_UNBOUND（V1/add_evidence）；单元的 claim_revision_id 必须存在
- *     （INVALID_NODE_REF），其 evidence links 必须属于该 claim（MISSING_CLAIM_LINK）。
- *     待契约确认：table 单元的类型系统未冻结（report-nodes.md §5），本实现以
- *     "单元声明了证据引用"作为"承载事实"的判定标志；
- *   - heading/connective：不得携带事实字段（INVALID_NODE_SHAPE，V0/rerender）。
+ *   - fact：claim_revision_id ∈ 快照结论；evidence_link_revision_ids 非空、存在且属于该 claim；
+ *   - inference：claim_revision_id ∈ 快照；dependency_ids 非空、存在且 child 为该 claim；
+ *   - recommendation：claim_revision_id ∈ 快照；
+ *   - conflict（N02 §9.4 双形态）：
+ *     * 形态 1（跨结论对立）：≥2 条不同结论修订且 evidence_link_revision_ids 非空、全部属于所列结论；
+ *     * 形态 2（单结论正反冲突）：1 条在快照中 epistemic_status==='disputed' 的结论修订，且
+ *       evidence_link_revision_ids 至少包含 1 条 supports 与 1 条 contradicts（均属于该结论）；
+ *     * 不满足任一形态 → CONFLICT_INVALID（V2/blocks_delivery/show_conflict）；
+ *   - gap：question_id ∈ 快照 question_ids 且 reason 非空；
+ *   - table：列 key 唯一、单元列 key 有效；承载事实的单元必须绑定结论修订且其 evidence links 属于该结论；
+ *   - heading/connective：不得携带事实承载字段（INVALID_NODE_SHAPE，V0/rerender）。
  */
 export function validateReportTree(
   tree: ReportTree,
@@ -290,21 +603,12 @@ export function validateReportTree(
       }
       case 'conflict': {
         const distinctClaims = new Set(node.claim_revision_ids);
-        if (distinctClaims.size < 2) {
-          findings.push(
-            structuralFinding(
-              'CONFLICT_INVALID',
-              'V2',
-              'report_node',
-              node.node_id,
-              `conflict 节点 ${node.node_id} 至少需要两个不同结论（§6.1：呈现分歧而非单选一方）`,
-              'show_conflict',
-              [node.node_id],
-            ),
-          );
-        }
+        const resolvedClaims: ClaimRevision[] = [];
         for (const claimRevisionId of node.claim_revision_ids) {
-          requireClaimReference(claimRevisionId, node.node_id, index, findings);
+          const claim = requireClaimReference(claimRevisionId, node.node_id, index, findings);
+          if (claim !== null) {
+            resolvedClaims.push(claim);
+          }
         }
         if (node.evidence_link_revision_ids.length === 0) {
           findings.push(
@@ -319,6 +623,7 @@ export function validateReportTree(
             ),
           );
         }
+        const ownedLinks: EvidenceLinkRevision[] = [];
         for (const linkId of node.evidence_link_revision_ids) {
           const link = index.evidence_links_by_id.get(linkId);
           if (link === undefined) {
@@ -343,6 +648,52 @@ export function validateReportTree(
                 `conflict 节点 ${node.node_id} 引用的证据关系修订不属于其列出的结论`,
                 'add_evidence',
                 [node.node_id, linkId],
+              ),
+            );
+          } else {
+            ownedLinks.push(link);
+          }
+        }
+
+        // N02 §9.4 双形态规则：
+        //   形态 1：≥2 条不同结论修订；
+        //   形态 2：1 条 epistemic_status==='disputed' 的结论修订，且同时包含 ≥1 supports 与 ≥1 contradicts 链接。
+        if (distinctClaims.size === 0) {
+          findings.push(
+            structuralFinding(
+              'CONFLICT_INVALID',
+              'V2',
+              'report_node',
+              node.node_id,
+              `conflict 节点 ${node.node_id} 未列出任何结论修订（N02 §9.4）`,
+              'show_conflict',
+              [node.node_id],
+            ),
+          );
+        } else if (distinctClaims.size === 1) {
+          const soleClaimId = [...distinctClaims][0];
+          const soleClaim = resolvedClaims.find((c) => c.claim_revision_id === soleClaimId);
+          const hasSupports = ownedLinks.some(
+            (link) => link.claim_revision_id === soleClaimId && link.relation === 'supports',
+          );
+          const hasContradicts = ownedLinks.some(
+            (link) => link.claim_revision_id === soleClaimId && link.relation === 'contradicts',
+          );
+          const validSingleDisputedForm =
+            soleClaim !== undefined &&
+            soleClaim.epistemic_status === 'disputed' &&
+            hasSupports &&
+            hasContradicts;
+          if (!validSingleDisputedForm) {
+            findings.push(
+              structuralFinding(
+                'CONFLICT_INVALID',
+                'V2',
+                'report_node',
+                node.node_id,
+                `conflict 节点 ${node.node_id} 须包含 ≥2 条不同结论，或包含 1 条 disputed 结论并同时给出 supports 与 contradicts 证据链接（N02 §9.4）`,
+                'show_conflict',
+                [node.node_id, soleClaimId],
               ),
             );
           }
@@ -399,6 +750,19 @@ export function validateReportTree(
         for (let rowIndex = 0; rowIndex < node.rows.length; rowIndex += 1) {
           const row = node.rows[rowIndex];
           for (const cell of row) {
+            if (!columnKeys.has(cell.key)) {
+              findings.push(
+                structuralFinding(
+                  'TABLE_COLUMN_INVALID',
+                  'V0',
+                  'table_column',
+                  cell.key,
+                  `table 节点 ${node.node_id} 第 ${rowIndex} 行单元引用了未声明的列 key：${cell.key}`,
+                  'rerender',
+                  [node.node_id, cell.key],
+                ),
+              );
+            }
             // 承载事实的单元（声明了证据引用）必须绑定结论修订（§6.1 表格行）。
             if (
               cell.claim_revision_id === undefined &&
@@ -507,6 +871,7 @@ export function validateReportTree(
  *     结论修订按首次出现顺序确定性编号（从 1 开始）；
  *   - 同一 claim 在多个节点出现时合并 entry：evidence_link_revision_ids / anchor_ids
  *     按出现顺序去重合并，source_version_ids 由锚点经 index.anchors_by_id 解析后同样合并；
+ *   - 同步记录确定性 display_positions（node_id + 局部引用标签，对应 citation-manifest.schema.json）；
  *   - 编号属于报告修订，不作为全局身份（§6.2）。
  * 前提：树已通过 validateReportTree。引用了索引中不存在的 claim/link/anchor 时
  * 抛 VALIDATION_BLOCKED（reason='claim_not_in_index' / 'link_not_in_index' / 'anchor_not_in_index'）。
@@ -539,11 +904,23 @@ export function buildCitationManifest(
         evidence_link_revision_ids: [],
         anchor_ids: [],
         source_version_ids: [],
+        display_positions: [],
       };
       entryByClaim.set(claimRevisionId, entry);
       entries.push(entry);
     }
     return entry;
+  };
+
+  const recordPosition = (entry: CitationEntry, nodeId: string, anchorLabel?: string): void => {
+    const positions = entry.display_positions ?? [];
+    const label = anchorLabel ?? `[${entry.number}]`;
+    const exists = positions.some((p) => p.node_id === nodeId && p.anchor_label === label);
+    if (!exists) {
+      const pos: CitationDisplayPosition = { node_id: nodeId, anchor_label: label };
+      positions.push(pos);
+      entry.display_positions = positions;
+    }
   };
 
   const addLink = (entry: CitationEntry, linkId: string): void => {
@@ -581,6 +958,7 @@ export function buildCitationManifest(
     switch (node.type) {
       case 'fact': {
         const entry = ensureEntry(node.claim_revision_id);
+        recordPosition(entry, node.node_id);
         for (const linkId of node.evidence_link_revision_ids) {
           addLink(entry, linkId);
         }
@@ -588,14 +966,14 @@ export function buildCitationManifest(
       }
       case 'inference':
       case 'recommendation': {
-        // 推断/推荐节点本身不携带证据链接；其依据通过前提依赖（§4.4）回溯，
-        // 清单 entry 按当前信息登记（evidence links 为空），待契约冻结依赖回溯映射后扩展。
-        ensureEntry(node.claim_revision_id);
+        const entry = ensureEntry(node.claim_revision_id);
+        recordPosition(entry, node.node_id);
         break;
       }
       case 'conflict': {
         for (const claimRevisionId of node.claim_revision_ids) {
-          ensureEntry(claimRevisionId);
+          const entry = ensureEntry(claimRevisionId);
+          recordPosition(entry, node.node_id);
         }
         for (const linkId of node.evidence_link_revision_ids) {
           const link = index.evidence_links_by_id.get(linkId);
@@ -604,16 +982,17 @@ export function buildCitationManifest(
               details: { reason: 'link_not_in_index', evidence_link_revision_id: linkId },
             });
           }
-          // 冲突证据按其所属结论归入对应 entry（链接绑定单一结论修订，§4.3）。
           addLink(ensureEntry(link.claim_revision_id), linkId);
         }
         break;
       }
       case 'table': {
-        for (const row of node.rows) {
+        for (let rowIndex = 0; rowIndex < node.rows.length; rowIndex += 1) {
+          const row = node.rows[rowIndex];
           for (const cell of row) {
             if (cell.claim_revision_id !== undefined) {
               const entry = ensureEntry(cell.claim_revision_id);
+              recordPosition(entry, node.node_id, `[${entry.number}] (row ${rowIndex}, col ${cell.key})`);
               for (const linkId of cell.evidence_link_revision_ids ?? []) {
                 addLink(entry, linkId);
               }

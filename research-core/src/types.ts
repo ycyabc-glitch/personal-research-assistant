@@ -231,7 +231,12 @@ export interface RecommendationNode {
 export interface ConflictNode {
   node_id: string;
   type: 'conflict';
-  /** 相互冲突的结论（至少两个），报告中呈现分歧而非单选一方（§6.1）。 */
+  /**
+   * 冲突结论修订集合（N02 §9.4 双形态）：
+   *   - 形态 1（跨结论对立）：≥2 条不同结论修订；
+   *   - 形态 2（单结论正反冲突）：1 条 epistemic_status='disputed' 的结论修订，且
+   *     evidence_link_revision_ids 同时包含至少 1 条 supports 与 1 条 contradicts 链接。
+   */
   claim_revision_ids: string[];
   evidence_link_revision_ids: string[];
 }
@@ -281,6 +286,12 @@ export interface ReportTree {
   nodes: ReportNode[];
 }
 
+/** 引用在报告节点/产物中的展示位置（contracts/schemas/citation-manifest.schema.json）。 */
+export interface CitationDisplayPosition {
+  node_id: string;
+  anchor_label?: string;
+}
+
 /** 引用清单条目（§6.2）：编号属于报告修订，不作为全局身份。 */
 export interface CitationEntry {
   number: number;
@@ -288,6 +299,7 @@ export interface CitationEntry {
   evidence_link_revision_ids: string[];
   anchor_ids: string[];
   source_version_ids: string[];
+  display_positions?: CitationDisplayPosition[];
 }
 
 export interface CitationManifest {
