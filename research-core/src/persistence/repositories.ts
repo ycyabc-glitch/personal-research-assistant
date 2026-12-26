@@ -2,6 +2,7 @@
 // 由上层服务以单个 withTransaction 组合 UnitOfWork）。
 // 所有查询一律按 project_id 隔离，杜绝仅凭单 ID 跨项目读取或写入（§10、A20）。
 
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 
 import { canonicalJsonStringify, sortIds, stableHash } from '../canonical.ts';
@@ -23,10 +24,19 @@ import type {
   EvidenceLinkRevision,
   OperationStatus,
   QualityFlag,
+  QuestionCoverageRecord,
+  RepairAction,
   ReportRevision,
   ResearchSnapshot,
   ReviewLevel,
+  ReviewMethod,
   ReviewRecord,
+  ValidationFinding,
+  ValidationInputHashes,
+  ValidationLayer,
+  ValidationLayerResults,
+  ValidationRun,
+  ValidationSeverity,
 } from '../types.ts';
 
 // ---------------------------------------------------------------------------
@@ -2208,4 +2218,459 @@ export function loadCitationManifestEntries(
     anchor_ids: JSON.parse(row.anchor_ids) as string[],
     source_version_ids: JSON.parse(row.source_version_ids) as string[],
   }));
+}
+
+// ---------------------------------------------------------------------------
+// N06：validation_run / validation_finding / delivery_receipt / V1 块与复核批查
+// ---------------------------------------------------------------------------
+
+/** 按 N02 §8.3.3 确定性推导验证记录对应的 review_level（模型复核永不可标 human_reviewed_scoped）。 */
+export function deriveValidationReviewLevel(
+  policy: 'exploratory' | 'standard' | 'reviewed',
+  layerResults: ValidationLayerResults,
+  findings: readonly ValidationFinding[],
+): ReviewLevel {
+  if (
+    policy === 'reviewed' &&
+    layerResults.V0 === 'passed' &&
+    layerResults.V1 === 'passed' &&
+    layerResults.V2 !== 'not_run' &&
+    !findings.some(
+      (f) => f.code === 'HUMAN_REVIEW_REQUIRED' || f.code === 'REVIEW_INPUT_HASH_MISMATCH',
+    )
+  ) {
+    return 'human_reviewed_scoped';
+  }
+  return 'model_assisted';
+}
+
+export function loadDocumentBlocksByIds(
+  db: DatabaseSync,
+  projectId: string,
+  blockIds: readonly string[],
+): Map<string, DocumentBlockChainRow> {
+  const map = new Map<string, DocumentBlockChainRow>();
+  if (blockIds.length === 0) {
+    return map;
+  }
+  const uniqueIds = [...new Set(blockIds)];
+  const ph = uniqueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT b.project_id, b.block_id, b.parse_revision_id, pr.source_version_id,
+              sv.source_id, s.upstream_source_id, sv.object_id, co.object_state,
+              sv.version_label, b.ordinal, b.block_type, b.text, b.text_sha256,
+              b.locator, b.source_map
+         FROM document_block b
+         JOIN parse_revision pr
+           ON pr.project_id = b.project_id AND pr.parse_revision_id = b.parse_revision_id
+         JOIN source_version sv
+           ON sv.project_id = pr.project_id AND sv.source_version_id = pr.source_version_id
+         JOIN source s
+           ON s.project_id = sv.project_id AND s.source_id = sv.source_id
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE b.project_id = ? AND b.block_id IN (${ph})`,
+    )
+    .all(projectId, ...uniqueIds) as unknown as Array<{
+    project_id: string;
+    block_id: string;
+    parse_revision_id: string;
+    source_version_id: string;
+    source_id: string;
+    upstream_source_id: string | null;
+    object_id: string;
+    object_state: string;
+    version_label: string;
+    ordinal: number | bigint;
+    block_type: string;
+    text: string;
+    text_sha256: string;
+    locator: string;
+    source_map: string | null;
+  }>;
+  for (const row of rows) {
+    map.set(row.block_id, {
+      project_id: row.project_id,
+      block_id: row.block_id,
+      parse_revision_id: row.parse_revision_id,
+      source_version_id: row.source_version_id,
+      source_id: row.source_id,
+      upstream_source_id: row.upstream_source_id,
+      object_id: row.object_id,
+      object_state: row.object_state as 'temporary' | 'visible' | 'deleted',
+      version_label: row.version_label,
+      ordinal: Number(row.ordinal),
+      block_type: row.block_type,
+      text: row.text,
+      text_sha256: row.text_sha256,
+      locator: JSON.parse(row.locator) as AnchorLocator,
+      source_map: row.source_map === null ? null : (JSON.parse(row.source_map) as unknown),
+    });
+  }
+  return map;
+}
+
+export function loadReviewRecordsByIds(
+  db: DatabaseSync,
+  projectId: string,
+  reviewIds: readonly string[],
+): Map<string, ReviewRecord> {
+  const map = new Map<string, ReviewRecord>();
+  if (reviewIds.length === 0) {
+    return map;
+  }
+  const uniqueIds = [...new Set(reviewIds)];
+  const ph = uniqueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT project_id, review_id, subject_type, subject_revision_id,
+              judgement, method, reviewer_build, input_hash, rationale, reviewed_at
+         FROM review_record
+        WHERE project_id = ? AND review_id IN (${ph})`,
+    )
+    .all(projectId, ...uniqueIds) as unknown as ReviewRecord[];
+  for (const row of rows) {
+    map.set(row.review_id, row);
+  }
+  return map;
+}
+
+export function insertValidationRunAndFindingsInTx(db: DatabaseSync, run: ValidationRun): void {
+  db.prepare(
+    `INSERT INTO validation_run (
+       project_id, validation_run_id, report_revision_id, policy,
+       layer_results, input_hashes, critical_question_coverage,
+       unresolved_finding_ids, delivery_eligibility, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    run.project_id,
+    run.validation_run_id,
+    run.report_revision_id,
+    run.policy,
+    canonicalJsonStringify(run.layer_results),
+    canonicalJsonStringify(run.input_hashes),
+    canonicalJsonStringify(run.critical_question_coverage),
+    canonicalJsonStringify(run.unresolved_finding_ids),
+    run.delivery_eligibility,
+    run.created_at,
+  );
+
+  const stmt = db.prepare(
+    `INSERT INTO validation_finding (
+       project_id, finding_id, validation_run_id, code, layer, severity,
+       target_type, target_revision_id, message, repair_action,
+       evidence_refs, method, reviewer_build
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const finding of run.findings) {
+    const findingId = finding.finding_id ?? `fnd_${randomUUID()}`;
+    stmt.run(
+      run.project_id,
+      findingId,
+      run.validation_run_id,
+      finding.code,
+      finding.layer,
+      finding.severity,
+      finding.target_type,
+      finding.target_revision_id,
+      finding.message,
+      finding.repair_action,
+      canonicalJsonStringify(finding.evidence_refs),
+      finding.method ?? null,
+      finding.reviewer_build ?? null,
+    );
+  }
+}
+
+interface RawValidationRunRow {
+  project_id: string;
+  validation_run_id: string;
+  report_revision_id: string;
+  validation_policy_id: string;
+  policy: 'exploratory' | 'standard' | 'reviewed';
+  layer_results: string;
+  input_hashes: string;
+  critical_question_coverage: string | null;
+  unresolved_finding_ids: string | null;
+  delivery_eligibility: 'complete' | 'partial_only' | 'blocked';
+  created_at: string;
+}
+
+interface RawValidationFindingRow {
+  finding_id: string;
+  code: string;
+  layer: string;
+  severity: string;
+  target_type: string;
+  target_revision_id: string;
+  message: string;
+  repair_action: string;
+  evidence_refs: string;
+  method: string | null;
+  reviewer_build: string | null;
+}
+
+function loadFindingsForValidationRun(
+  db: DatabaseSync,
+  projectId: string,
+  validationRunId: string,
+): ValidationFinding[] {
+  const rows = db
+    .prepare(
+      `SELECT finding_id, code, layer, severity, target_type, target_revision_id,
+              message, repair_action, evidence_refs, method, reviewer_build
+         FROM validation_finding
+        WHERE project_id = ? AND validation_run_id = ?
+        ORDER BY rowid ASC`,
+    )
+    .all(projectId, validationRunId) as unknown as RawValidationFindingRow[];
+  return rows.map((row) => ({
+    finding_id: row.finding_id,
+    code: row.code,
+    layer: row.layer as ValidationLayer,
+    severity: row.severity as ValidationSeverity,
+    target_type: row.target_type,
+    target_revision_id: row.target_revision_id,
+    message: row.message,
+    repair_action: row.repair_action as RepairAction,
+    evidence_refs: JSON.parse(row.evidence_refs) as string[],
+    ...(row.method !== null ? { method: row.method as ReviewMethod } : {}),
+    ...(row.reviewer_build !== null ? { reviewer_build: row.reviewer_build } : {}),
+  }));
+}
+
+function mapValidationRunRow(
+  db: DatabaseSync,
+  row: RawValidationRunRow,
+): ValidationRun {
+  const layerResults = JSON.parse(row.layer_results) as ValidationLayerResults;
+  const inputHashes = JSON.parse(row.input_hashes) as ValidationInputHashes;
+  const coverage =
+    row.critical_question_coverage !== null
+      ? (JSON.parse(row.critical_question_coverage) as QuestionCoverageRecord[])
+      : [];
+  const unresolvedIds =
+    row.unresolved_finding_ids !== null
+      ? (JSON.parse(row.unresolved_finding_ids) as string[])
+      : [];
+  const findings = loadFindingsForValidationRun(db, row.project_id, row.validation_run_id);
+  return {
+    schema_version: '1.0',
+    validation_run_id: row.validation_run_id,
+    project_id: row.project_id,
+    report_revision_id: row.report_revision_id,
+    validation_policy_id: row.validation_policy_id,
+    policy: row.policy,
+    review_level: deriveValidationReviewLevel(row.policy, layerResults, findings),
+    layer_results: layerResults,
+    findings,
+    critical_question_coverage: coverage,
+    unresolved_finding_ids: unresolvedIds,
+    delivery_eligibility: row.delivery_eligibility,
+    input_hashes: inputHashes,
+    created_at: row.created_at,
+  };
+}
+
+export function loadValidationRunRow(
+  db: DatabaseSync,
+  projectId: string,
+  validationRunId: string,
+): ValidationRun | undefined {
+  const row = db
+    .prepare(
+      `SELECT vr.project_id, vr.validation_run_id, vr.report_revision_id,
+              rr.validation_policy_id, vr.policy, vr.layer_results, vr.input_hashes,
+              vr.critical_question_coverage, vr.unresolved_finding_ids,
+              vr.delivery_eligibility, vr.created_at
+         FROM validation_run vr
+         JOIN report_revision rr
+           ON rr.project_id = vr.project_id AND rr.report_revision_id = vr.report_revision_id
+        WHERE vr.project_id = ? AND vr.validation_run_id = ?`,
+    )
+    .get(projectId, validationRunId) as RawValidationRunRow | undefined;
+  return row ? mapValidationRunRow(db, row) : undefined;
+}
+
+export function listValidationRunsByReportRevision(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+): ValidationRun[] {
+  const rows = db
+    .prepare(
+      `SELECT vr.project_id, vr.validation_run_id, vr.report_revision_id,
+              rr.validation_policy_id, vr.policy, vr.layer_results, vr.input_hashes,
+              vr.critical_question_coverage, vr.unresolved_finding_ids,
+              vr.delivery_eligibility, vr.created_at
+         FROM validation_run vr
+         JOIN report_revision rr
+           ON rr.project_id = vr.project_id AND rr.report_revision_id = vr.report_revision_id
+        WHERE vr.project_id = ? AND vr.report_revision_id = ?
+        ORDER BY vr.created_at ASC, vr.validation_run_id ASC`,
+    )
+    .all(projectId, reportRevisionId) as unknown as RawValidationRunRow[];
+  return rows.map((row) => mapValidationRunRow(db, row));
+}
+
+export function updateReportRevisionValidationStateInTx(
+  db: DatabaseSync,
+  projectId: string,
+  reportRevisionId: string,
+  input: {
+    validation_run_id: string;
+    review_level: ReviewLevel;
+    delivery_status?: DeliveryStatus;
+  },
+): void {
+  if (input.delivery_status !== undefined) {
+    db.prepare(
+      `UPDATE report_revision
+          SET validation_run_id = ?, review_level = ?, delivery_status = ?
+        WHERE project_id = ? AND report_revision_id = ?`,
+    ).run(
+      input.validation_run_id,
+      input.review_level,
+      input.delivery_status,
+      projectId,
+      reportRevisionId,
+    );
+    return;
+  }
+  db.prepare(
+    `UPDATE report_revision
+        SET validation_run_id = ?, review_level = ?
+      WHERE project_id = ? AND report_revision_id = ?`,
+  ).run(input.validation_run_id, input.review_level, projectId, reportRevisionId);
+}
+
+export interface DeliveryReceiptRow {
+  project_id: string;
+  delivery_id: string;
+  task_id: string;
+  spec_revision: number;
+  operation_id: string;
+  report_revision_id: string;
+  validation_run_id: string;
+  delivery_status: 'delivered_complete' | 'delivered_partial';
+  review_level: ReviewLevel;
+  artifact_object_id: string;
+  artifact_hash: string;
+  policy_epoch: string;
+  control_revision: number;
+  created_at: string;
+}
+
+interface RawDeliveryReceiptRow {
+  project_id: string;
+  delivery_id: string;
+  task_id: string;
+  spec_revision: number | bigint;
+  operation_id: string;
+  report_revision_id: string;
+  validation_run_id: string;
+  delivery_status: string;
+  review_level: string;
+  artifact_object_id: string;
+  artifact_hash: string;
+  policy_epoch: string;
+  control_revision: number | bigint;
+  created_at: string;
+}
+
+function mapDeliveryReceiptRow(row: RawDeliveryReceiptRow): DeliveryReceiptRow {
+  return {
+    project_id: row.project_id,
+    delivery_id: row.delivery_id,
+    task_id: row.task_id,
+    spec_revision: Number(row.spec_revision),
+    operation_id: row.operation_id,
+    report_revision_id: row.report_revision_id,
+    validation_run_id: row.validation_run_id,
+    delivery_status: row.delivery_status as 'delivered_complete' | 'delivered_partial',
+    review_level: row.review_level as ReviewLevel,
+    artifact_object_id: row.artifact_object_id,
+    artifact_hash: row.artifact_hash,
+    policy_epoch: row.policy_epoch,
+    control_revision: Number(row.control_revision),
+    created_at: row.created_at,
+  };
+}
+
+export function insertDeliveryReceiptRow(db: DatabaseSync, row: DeliveryReceiptRow): void {
+  db.prepare(
+    `INSERT INTO delivery_receipt (
+       project_id, delivery_id, task_id, spec_revision, operation_id,
+       report_revision_id, validation_run_id, delivery_status, review_level,
+       artifact_object_id, artifact_hash, policy_epoch, control_revision, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.delivery_id,
+    row.task_id,
+    row.spec_revision,
+    row.operation_id,
+    row.report_revision_id,
+    row.validation_run_id,
+    row.delivery_status,
+    row.review_level,
+    row.artifact_object_id,
+    row.artifact_hash,
+    row.policy_epoch,
+    row.control_revision,
+    row.created_at,
+  );
+}
+
+export function loadDeliveryReceiptRow(
+  db: DatabaseSync,
+  projectId: string,
+  deliveryId: string,
+): DeliveryReceiptRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, delivery_id, task_id, spec_revision, operation_id,
+              report_revision_id, validation_run_id, delivery_status, review_level,
+              artifact_object_id, artifact_hash, policy_epoch, control_revision, created_at
+         FROM delivery_receipt
+        WHERE project_id = ? AND delivery_id = ?`,
+    )
+    .get(projectId, deliveryId) as RawDeliveryReceiptRow | undefined;
+  return row ? mapDeliveryReceiptRow(row) : undefined;
+}
+
+export function loadDeliveryReceiptByOperationId(
+  db: DatabaseSync,
+  projectId: string,
+  operationId: string,
+): DeliveryReceiptRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, delivery_id, task_id, spec_revision, operation_id,
+              report_revision_id, validation_run_id, delivery_status, review_level,
+              artifact_object_id, artifact_hash, policy_epoch, control_revision, created_at
+         FROM delivery_receipt
+        WHERE project_id = ? AND operation_id = ?`,
+    )
+    .get(projectId, operationId) as RawDeliveryReceiptRow | undefined;
+  return row ? mapDeliveryReceiptRow(row) : undefined;
+}
+
+export function listDeliveryReceiptsByTask(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+): DeliveryReceiptRow[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, delivery_id, task_id, spec_revision, operation_id,
+              report_revision_id, validation_run_id, delivery_status, review_level,
+              artifact_object_id, artifact_hash, policy_epoch, control_revision, created_at
+         FROM delivery_receipt
+        WHERE project_id = ? AND task_id = ?
+        ORDER BY created_at DESC, delivery_id DESC`,
+    )
+    .all(projectId, taskId) as unknown as RawDeliveryReceiptRow[];
+  return rows.map(mapDeliveryReceiptRow);
 }

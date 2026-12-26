@@ -342,8 +342,40 @@ export type RepairAction =
   | 'rerender'
   | 'reauthorize';
 
-/** ValidationFinding（§6.5）：语义发现另存 method 与 reviewer_build。 */
+/** 验证单层结果枚举（N02 §8.1 冻结：not_run 绝不视为 passed）。 */
+export type ValidationLayerResult = 'passed' | 'failed' | 'not_run';
+
+/** V0–V4 五键三值结果映射（N02 §8.1）。 */
+export type ValidationLayerResults = Record<ValidationLayer, ValidationLayerResult>;
+
+/** ValidationRun.input_hashes 冻结的 9 个 64 位小写十六进制 SHA-256 键（N02 §8.2）。 */
+export interface ValidationInputHashes {
+  task_spec_hash: string;
+  snapshot_manifest_hash: string;
+  report_tree_hash: string;
+  citation_manifest_hash: string;
+  artifact_sha256: string;
+  validation_policy_hash: string;
+  validator_build_hash: string;
+  renderer_build_hash: string;
+  review_records_set_hash: string;
+}
+
+/** 单个研究问题的 V3 覆盖状态（N02 §8.3.1）。 */
+export type QuestionCoverageStatus = 'answered' | 'partial' | 'gap';
+
+/** 单个研究问题的 V3 覆盖记录（N02 §8.3.1，按 question_id 升序排列）。 */
+export interface QuestionCoverageRecord {
+  question_id: string;
+  is_key: boolean;
+  status: QuestionCoverageStatus;
+  supporting_claim_revision_ids: string[];
+  gap_node_ids: string[];
+}
+
+/** ValidationFinding（§6.5 / validation-run.schema.json）：语义发现另存 method 与 reviewer_build。 */
 export interface ValidationFinding {
+  finding_id?: string;
   code: string;
   layer: ValidationLayer;
   severity: ValidationSeverity;
@@ -356,16 +388,21 @@ export interface ValidationFinding {
   reviewer_build?: string;
 }
 
-/** ValidationRun（§6.5）：任何相关输入变动使旧验证不再适用于新报告（STALE_VALIDATION）。 */
+/** ValidationRun（§6.5 / N02 §8 / validation-run.schema.json）：任何相关输入变动使旧验证失效（STALE_VALIDATION）。 */
 export interface ValidationRun {
+  schema_version: '1.0';
   validation_run_id: string;
   project_id: string;
   report_revision_id: string;
+  validation_policy_id: string;
   policy: 'exploratory' | 'standard' | 'reviewed';
-  layer_results: Record<ValidationLayer, string>;
+  review_level: ReviewLevel;
+  layer_results: ValidationLayerResults;
   findings: ValidationFinding[];
+  critical_question_coverage: QuestionCoverageRecord[];
+  unresolved_finding_ids: string[];
   delivery_eligibility: 'complete' | 'partial_only' | 'blocked';
-  input_hashes: Record<string, string>;
+  input_hashes: ValidationInputHashes;
   created_at: string;
 }
 
