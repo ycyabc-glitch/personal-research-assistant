@@ -2674,3 +2674,275 @@ export function listDeliveryReceiptsByTask(
     .all(projectId, taskId) as unknown as RawDeliveryReceiptRow[];
   return rows.map(mapDeliveryReceiptRow);
 }
+
+// ---------------------------------------------------------------------------
+// N07：retrieval_record 审计台账与权限前过滤文档块查询
+// ---------------------------------------------------------------------------
+
+/** 检索审计记录中的单条候选摘要（N02 §6.2.8：仅存 ID 与评分，不存无权候选、不存正文）。 */
+export interface RetrievalCandidateAuditEntry {
+  block_id: string;
+  source_version_id: string;
+  parse_revision_id: string;
+  score: number;
+}
+
+export interface RetrievalRecordRow {
+  project_id: string;
+  retrieval_id: string;
+  task_id: string;
+  question_id: string;
+  spec_revision: number;
+  query: string;
+  retrieval_config_version: string;
+  allowed_source_version_ids: string[];
+  candidate_results: RetrievalCandidateAuditEntry[];
+  policy_epoch: string;
+  created_at: string;
+}
+
+interface RawRetrievalRecordRow {
+  project_id: string;
+  retrieval_id: string;
+  task_id: string;
+  question_id: string;
+  spec_revision: number | bigint;
+  query: string;
+  retrieval_config_version: string;
+  allowed_source_version_ids: string;
+  candidate_results: string;
+  policy_epoch: string;
+  created_at: string;
+}
+
+function mapRetrievalRecordRow(row: RawRetrievalRecordRow): RetrievalRecordRow {
+  return {
+    project_id: row.project_id,
+    retrieval_id: row.retrieval_id,
+    task_id: row.task_id,
+    question_id: row.question_id,
+    spec_revision: Number(row.spec_revision),
+    query: row.query,
+    retrieval_config_version: row.retrieval_config_version,
+    allowed_source_version_ids: JSON.parse(row.allowed_source_version_ids) as string[],
+    candidate_results: JSON.parse(row.candidate_results) as RetrievalCandidateAuditEntry[],
+    policy_epoch: row.policy_epoch,
+    created_at: row.created_at,
+  };
+}
+
+export function insertRetrievalRecordRow(db: DatabaseSync, row: RetrievalRecordRow): void {
+  db.prepare(
+    `INSERT INTO retrieval_record (
+       project_id, retrieval_id, task_id, question_id, spec_revision, query,
+       retrieval_config_version, allowed_source_version_ids, candidate_results,
+       policy_epoch, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    row.project_id,
+    row.retrieval_id,
+    row.task_id,
+    row.question_id,
+    row.spec_revision,
+    row.query,
+    row.retrieval_config_version,
+    canonicalJsonStringify(sortIds(row.allowed_source_version_ids)),
+    canonicalJsonStringify(row.candidate_results),
+    row.policy_epoch,
+    row.created_at,
+  );
+}
+
+export function loadRetrievalRecordRow(
+  db: DatabaseSync,
+  projectId: string,
+  retrievalId: string,
+): RetrievalRecordRow | undefined {
+  const row = db
+    .prepare(
+      `SELECT project_id, retrieval_id, task_id, question_id, spec_revision, query,
+              retrieval_config_version, allowed_source_version_ids, candidate_results,
+              policy_epoch, created_at
+         FROM retrieval_record
+        WHERE project_id = ? AND retrieval_id = ?`,
+    )
+    .get(projectId, retrievalId) as RawRetrievalRecordRow | undefined;
+  return row ? mapRetrievalRecordRow(row) : undefined;
+}
+
+export function listRetrievalRecordsByTask(
+  db: DatabaseSync,
+  projectId: string,
+  taskId: string,
+): RetrievalRecordRow[] {
+  const rows = db
+    .prepare(
+      `SELECT project_id, retrieval_id, task_id, question_id, spec_revision, query,
+              retrieval_config_version, allowed_source_version_ids, candidate_results,
+              policy_epoch, created_at
+         FROM retrieval_record
+        WHERE project_id = ? AND task_id = ?
+        ORDER BY created_at DESC, retrieval_id DESC`,
+    )
+    .all(projectId, taskId) as unknown as RawRetrievalRecordRow[];
+  return rows.map(mapRetrievalRecordRow);
+}
+
+/** 批量解析 parse_revision_id → source_version_id（按 project_id 隔离）。 */
+export function loadParseRevisionOwnersMap(
+  db: DatabaseSync,
+  projectId: string,
+  parseRevisionIds: readonly string[],
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (parseRevisionIds.length === 0) {
+    return map;
+  }
+  const uniqueIds = [...new Set(parseRevisionIds)];
+  const ph = uniqueIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT parse_revision_id, source_version_id
+         FROM parse_revision
+        WHERE project_id = ? AND parse_revision_id IN (${ph})`,
+    )
+    .all(projectId, ...uniqueIds) as unknown as Array<{
+    parse_revision_id: string;
+    source_version_id: string;
+  }>;
+  for (const row of rows) {
+    map.set(row.parse_revision_id, row.source_version_id);
+  }
+  return map;
+}
+
+/**
+ * 权限前过滤文档块查询（v0.2 §5.2 / N07）：
+ * 仅从当前项目内、已获授权且 content_object.object_state='visible' 的 source_version_ids 加载块；
+ * 若未指定 parse_revision_ids，则每个 source_version 仅选取最新登记的 parse_revision（避免同版本重复块）。
+ * 绝不读取或暴露任何无权、跨项目或已删除资料的块。
+ */
+export function loadAuthorizedBlocksForRetrieval(
+  db: DatabaseSync,
+  projectId: string,
+  opts: {
+    source_version_ids: readonly string[];
+    parse_revision_ids?: readonly string[];
+  },
+): DocumentBlockChainRow[] {
+  if (opts.source_version_ids.length === 0) {
+    return [];
+  }
+  const uniqueSvIds = sortIds([...new Set(opts.source_version_ids)]);
+  const svPh = uniqueSvIds.map(() => '?').join(', ');
+
+  let targetParseIds: string[];
+  if (opts.parse_revision_ids !== undefined && opts.parse_revision_ids.length > 0) {
+    const uniquePrIds = sortIds([...new Set(opts.parse_revision_ids)]);
+    const prPh = uniquePrIds.map(() => '?').join(', ');
+    const matched = db
+      .prepare(
+        `SELECT pr.parse_revision_id
+           FROM parse_revision pr
+           JOIN source_version sv
+             ON sv.project_id = pr.project_id AND sv.source_version_id = pr.source_version_id
+           JOIN content_object co
+             ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+          WHERE pr.project_id = ?
+            AND pr.source_version_id IN (${svPh})
+            AND pr.parse_revision_id IN (${prPh})
+            AND co.object_state = 'visible'`,
+      )
+      .all(projectId, ...uniqueSvIds, ...uniquePrIds) as unknown as Array<{
+      parse_revision_id: string;
+    }>;
+    targetParseIds = sortIds(matched.map((r) => r.parse_revision_id));
+  } else {
+    // 每个已授权 visible source_version 选取最新 parse_revision（按 rowid 降序、ID 降序确定性兜底）。
+    const allPrRows = db
+      .prepare(
+        `SELECT pr.rowid AS rid, pr.parse_revision_id, pr.source_version_id
+           FROM parse_revision pr
+           JOIN source_version sv
+             ON sv.project_id = pr.project_id AND sv.source_version_id = pr.source_version_id
+           JOIN content_object co
+             ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+          WHERE pr.project_id = ?
+            AND pr.source_version_id IN (${svPh})
+            AND co.object_state = 'visible'
+          ORDER BY pr.source_version_id ASC, pr.rowid DESC, pr.parse_revision_id DESC`,
+      )
+      .all(projectId, ...uniqueSvIds) as unknown as Array<{
+      rid: number | bigint;
+      parse_revision_id: string;
+      source_version_id: string;
+    }>;
+    const latestBySv = new Map<string, string>();
+    for (const row of allPrRows) {
+      if (!latestBySv.has(row.source_version_id)) {
+        latestBySv.set(row.source_version_id, row.parse_revision_id);
+      }
+    }
+    targetParseIds = sortIds([...latestBySv.values()]);
+  }
+
+  if (targetParseIds.length === 0) {
+    return [];
+  }
+  const prPh = targetParseIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT b.project_id, b.block_id, b.parse_revision_id, pr.source_version_id,
+              sv.source_id, s.upstream_source_id, sv.object_id, co.object_state,
+              sv.version_label, b.ordinal, b.block_type, b.text, b.text_sha256,
+              b.locator, b.source_map
+         FROM document_block b
+         JOIN parse_revision pr
+           ON pr.project_id = b.project_id AND pr.parse_revision_id = b.parse_revision_id
+         JOIN source_version sv
+           ON sv.project_id = pr.project_id AND sv.source_version_id = pr.source_version_id
+         JOIN source s
+           ON s.project_id = sv.project_id AND s.source_id = sv.source_id
+         JOIN content_object co
+           ON co.project_id = sv.project_id AND co.object_id = sv.object_id
+        WHERE b.project_id = ?
+          AND b.parse_revision_id IN (${prPh})
+          AND co.object_state = 'visible'
+        ORDER BY pr.source_version_id ASC, b.parse_revision_id ASC, b.ordinal ASC, b.block_id ASC`,
+    )
+    .all(projectId, ...targetParseIds) as unknown as Array<{
+    project_id: string;
+    block_id: string;
+    parse_revision_id: string;
+    source_version_id: string;
+    source_id: string;
+    upstream_source_id: string | null;
+    object_id: string;
+    object_state: string;
+    version_label: string;
+    ordinal: number | bigint;
+    block_type: string;
+    text: string;
+    text_sha256: string;
+    locator: string;
+    source_map: string | null;
+  }>;
+
+  return rows.map((row) => ({
+    project_id: row.project_id,
+    block_id: row.block_id,
+    parse_revision_id: row.parse_revision_id,
+    source_version_id: row.source_version_id,
+    source_id: row.source_id,
+    upstream_source_id: row.upstream_source_id,
+    object_id: row.object_id,
+    object_state: row.object_state as 'temporary' | 'visible' | 'deleted',
+    version_label: row.version_label,
+    ordinal: Number(row.ordinal),
+    block_type: row.block_type,
+    text: row.text,
+    text_sha256: row.text_sha256,
+    locator: JSON.parse(row.locator) as AnchorLocator,
+    source_map: row.source_map === null ? null : (JSON.parse(row.source_map) as unknown),
+  }));
+}
