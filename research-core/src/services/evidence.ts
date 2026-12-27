@@ -111,7 +111,7 @@ const EVIDENCE_RELATIONS: readonly EvidenceRelation[] = [
 ];
 
 /** 由块元数据导出锚点 quality_flags，绝不接受调用方/模型自由覆盖（§4.1）。 */
-function deriveQualityFlagsFromBlock(block: DocumentBlockChainRow): QualityFlag[] {
+export function deriveQualityFlagsFromBlock(block: DocumentBlockChainRow): QualityFlag[] {
   const flags = new Set<QualityFlag>();
   if (block.source_map !== null && typeof block.source_map === 'object' && !Array.isArray(block.source_map)) {
     const rawFlags = (block.source_map as Record<string, unknown>).quality_flags;

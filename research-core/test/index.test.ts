@@ -120,6 +120,13 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
     'inspectDeliveryReceiptService',
     'listDeliveryReceiptsService',
     'readDeliveredArtifactService',
+    // N07 finite lexical retrieval & audit services
+    'deriveQualityFlagsFromBlock',
+    'tokenizeForRetrieval',
+    'scoreDocumentBlocksLexically',
+    'searchEvidenceService',
+    'inspectRetrievalRecordService',
+    'listRetrievalRecordsService',
   ];
   for (const name of expectedFunctions) {
     assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);
@@ -135,6 +142,8 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
   assert.equal(typeof core.MARKDOWN_RENDERER_BUILD, 'string');
   assert.equal(core.CITATION_SECTION_HEADING, '## 引用清单');
   assert.equal(typeof core.DELIVERY_RECALL_BOUNDARY_NOTICE, 'string');
+  assert.equal(typeof core.RETRIEVAL_CONFIG_VERSION, 'string');
+  assert.equal(core.MAX_RETRIEVAL_LIMIT, 50);
 });
 
 test('N01 + E04 烟雾：经公共入口完成建库、迁移、幂等重放与同键冲突拒绝', async () => {

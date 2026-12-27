@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N06 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染，以及 V0–V4 分层验证与受控交付门禁。详见下文各节。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N06）中共同执行。有限检索服务（N07）与 G1/G2 端到端集成验收（N08–N10）尚未完成，不能由单元测试推断端到端系统已验收。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务。详见下文各节。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行。G1/G2 端到端集成验收（N08–N10）尚未完成，不能由单元测试推断端到端系统已验收。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、有限检索服务（N07）与 G1/G2 端到端验收（N08–N10）尚未实现。
+- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、向量/混合检索扩展与 G1/G2 端到端验收（N08–N10）尚未实现。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -204,4 +204,14 @@ const visible = listVisibleContentObjects(db, project.project_id);
   - `deliverReportService`（`report.deliver` T2 短事务，严格按 N02 §8.4 执行 12 步原子门禁：幂等重放实时复查权限与非删除状态、乐观修订与执行代次校验、9 键 `input_hashes` 精确比对防 `STALE_VALIDATION`、政策与人工复核二次核验、产物磁盘 SHA-256 与底层源非删除检查，同事务写入不可变 `delivery_receipt`、更新 `report_revision` 与 `task` 状态/控制修订并追加检查点；阶段稿不进 `Done`）；
   - `inspectDeliveryReceiptService`、`listDeliveryReceiptsService` 与 `readDeliveredArtifactService`（交付后再次读取强制实时鉴权与非删除核查，并附客户端召回边界声明 `DELIVERY_RECALL_BOUNDARY_NOTICE`）。
 
-对应测试文件：`test/services-n06.test.ts`（覆盖 E03、E05-B、E08、E09/D09、E10、E11、A12、A16、N02 §9 冲突门禁、`RESULT_UNKNOWN` 与取消迟到提交防护）及 `test/index.test.ts` 导出校验。有限检索服务（N07）、OpenClaw 适配与 G1/G2 端到端验收（N08–N10）尚未实现。
+对应测试文件：`test/services-n06.test.ts`（覆盖 E03、E05-B、E08、E09/D09、E10、E11、A12、A16、N02 §9 冲突门禁、`RESULT_UNKNOWN` 与取消迟到提交防护）及 `test/index.test.ts` 导出校验。
+
+## 有限资料词项检索与审计（N07）
+
+`src/persistence/repositories.ts` 权限前过滤块查询与 `retrieval_record` 仓库原语，以及 `src/services/retrieval.ts` 落实 [docs/contracts/research-loop.md §6.2.8 / §7.2 #5 / §7.3](../docs/contracts/research-loop.md) 与 v0.2 §5.2–§5.3，并由 `src/index.ts` 公开再导出：
+
+- `tokenizeForRetrieval` / `scoreDocumentBlocksLexically`：纯函数确定性中英混写词项分词与 BM25 打分（覆盖中文单字/双字术语、版本号、型号与数字单位，绝不改写原始 `DocumentBlock.text`；IDF 严格仅基于已授权候选块集合计算，消除无权语料评分侧信道）。
+- `searchEvidenceService`（`evidence.search`）：先执行项目、任务与资料集/固定版本读权与 `object_state='visible'` 权限前过滤（不透明拒绝显式越权/跨项目/已删除 `source_version_ids` 或 `parse_revision_ids`），多解析修订默认选取最新修订（支持显式 `parse_revision_ids` 与任务固定修订）；展示与落盘前在短事务内再次核对实时 `policy_epoch`、授权与非删除状态，失效候选立即丢弃或返回 `ACCESS_REVOKED`；向不可变 `retrieval_record` 仅写入已授权的 `allowed_source_version_ids` 与候选 ID/评分（不存正文、不存无权候选），并在幂等重放时复查实时授权与非删除状态（E09）。
+- `inspectRetrievalRecordService` / `listRetrievalRecordsService`：受控查询检索审计记录。
+
+对应测试文件：`test/services-n07.test.ts`（覆盖 E02、E13、A03、E09/D09/A18/A20 权限前过滤/零 IDF 侧信道/展示前并发撤权/重放阻断，以及 Schema、上限与墙钟预算校验）及 `test/index.test.ts` 导出校验。OpenClaw 适配与 G1/G2 端到端验收（N08–N10）尚未实现。
