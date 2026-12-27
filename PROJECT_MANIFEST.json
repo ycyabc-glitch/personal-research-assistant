@@ -80,17 +80,18 @@
       "async_operation_runner_and_recovery_n04",
       "report_storage_and_markdown_renderer_n05",
       "validation_service_v0_v4",
-      "retrieval_service"
+      "retrieval_service",
+      "g1_integration_acceptance_tests_n08"
     ],
     "not_implemented": [
       "openclaw_adapter",
-      "end_to_end_runtime_and_g1_g2_acceptance"
+      "end_to_end_runtime_and_g2_real_host_acceptance"
     ],
     "check_command": "npm install && npm run typecheck && npm test",
     "integration_pending": [
-      "g1_g2_end_to_end_wiring"
+      "openclaw_host_adapter_and_g2_acceptance"
     ],
-    "implementation_scope": "Core foundations, v1->v2 migrations (N02), N03 trusted-context/persistence services, N04 async operations/recovery runner, N05 report persistence/constrained Markdown renderer, N06 V0-V4 validation/controlled delivery, and N07 finite lexical retrieval with tests; not an end-to-end runtime or acceptance result."
+    "implementation_scope": "Core foundations, v1->v2 migrations (N02), N03 trusted-context/persistence services, N04 async operations/recovery runner, N05 report persistence/constrained Markdown renderer, N06 V0-V4 validation/controlled delivery, N07 finite lexical retrieval, and N08 G1 deterministic closed-loop and OS subprocess crash-recovery integration tests (with execution record in docs/planning/g1-acceptance-record-v0.1.md); not an end-to-end local runtime or G2 real-host acceptance result."
   },
   "planned_components": [
     "openclaw_adapter",
@@ -99,5 +100,5 @@
   ],
   "runtime_implemented": false,
   "automatic_installation": false,
-  "status_basis_commit": "ccb91a6"
+  "status_basis_commit": "a20abe6"
 }

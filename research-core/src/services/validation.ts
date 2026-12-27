@@ -1765,22 +1765,39 @@ export async function evaluateReportValidation(
 
     // 6) 可选外部/模型语义复核提供方（在写事务外执行，支持 A16、数字单位语义核验、not_run 与 RESULT_UNKNOWN）。
     if (params.semantic_reviewer !== undefined) {
-      const providerOut = await params.semantic_reviewer.review(
-        {
-          project_id: context.project_id,
-          task_spec: currentSpec,
-          snapshot,
-          report_revision: revision,
-          report_tree: reportTree,
-          citation_manifest: citationManifest,
-          policy_spec: policySpec,
-          claims: [...registry.claims_by_id.values()],
-          evidence_links: [...registry.evidence_links_by_id.values()],
-          anchors: [...registry.anchors_by_id.values()],
-          reviews: collectedReviews.records,
-        },
-        params.signal,
-      );
+      let providerOut: SemanticReviewOutput;
+      try {
+        providerOut = await params.semantic_reviewer.review(
+          {
+            project_id: context.project_id,
+            task_spec: currentSpec,
+            snapshot,
+            report_revision: revision,
+            report_tree: reportTree,
+            citation_manifest: citationManifest,
+            policy_spec: policySpec,
+            claims: [...registry.claims_by_id.values()],
+            evidence_links: [...registry.evidence_links_by_id.values()],
+            anchors: [...registry.anchors_by_id.values()],
+            reviews: collectedReviews.records,
+          },
+          params.signal,
+        );
+      } catch (err) {
+        if (err instanceof ResearchCoreError) {
+          throw err;
+        }
+        throw new ResearchCoreError(
+          RESULT_UNKNOWN,
+          '外部语义复核调用异常且结果不明，须转入 reconciling 等待核对（A24 / E07）',
+          {
+            details: {
+              reason: 'semantic_reviewer_result_unknown',
+              reviewer_build: params.semantic_reviewer.reviewer_build,
+            },
+          },
+        );
+      }
       if (providerOut.budget_actual !== undefined) {
         budgetActual = providerOut.budget_actual;
       }

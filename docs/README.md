@@ -6,9 +6,9 @@
 
 ## 下一阶段实施方案
 
-[可恢复的研究闭环与聊天宿主接入 v0.1](planning/next-stage-research-loop-v0.1.md) 将当前模块连接为可验收任务，包含持久化补充、事务边界、V0–V4 验证、取消恢复、N01–N10 任务与 G1/G2 门槛。配套 [实施任务表](planning/next-stage-tasks-v0.1.csv) 可供后续派工；全部任务当前为 planned。
+[可恢复的研究闭环与聊天宿主接入 v0.1](planning/next-stage-research-loop-v0.1.md) 将当前模块连接为可验收任务，包含持久化补充、事务边界、V0–V4 验证、取消恢复、N01–N10 任务与 G1/G2 门槛。配套 [实施任务表](planning/next-stage-tasks-v0.1.csv) 保留立项时的规划基线；截至 N08 的工程闭环验收实测记录见 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md)。
 
-该方案是新的实施提案，不表示任务已派发、测试已通过或本地运行已完成；不改写以下历史归档。
+G1 工程闭环测试仅覆盖所测虚构资料与本机 Node/SQLite 工程闭环，不表示 OpenClaw 宿主适配（N09）、G2 真实宿主体验验收（N10）或完整本地运行已完成；不改写以下历史归档。
 
 ## 建议阅读顺序
 
