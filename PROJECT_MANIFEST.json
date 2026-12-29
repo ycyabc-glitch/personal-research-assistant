@@ -82,17 +82,18 @@
       "validation_service_v0_v4",
       "retrieval_service",
       "g1_integration_acceptance_tests_n08",
-      "host_and_model_adapter_ports_n09"
+      "host_and_model_adapter_ports_n09",
+      "g2_evaluation_harness_and_first_run_script_n10"
     ],
     "not_implemented": [
       "openclaw_live_gateway_plugin",
-      "end_to_end_runtime_and_g2_real_host_acceptance"
+      "end_to_end_runtime_and_g2_live_acceptance"
     ],
     "check_command": "npm install && npm run typecheck && npm test",
     "integration_pending": [
-      "openclaw_live_gateway_plugin_and_g2_real_model_acceptance"
+      "openclaw_live_gateway_plugin_and_g2_real_model_and_human_acceptance"
     ],
-    "implementation_scope": "Core foundations, v1->v2 migrations (N02), N03 trusted-context/persistence services, N04 async operations/recovery runner, N05 report persistence/constrained Markdown renderer, N06 V0-V4 validation/controlled delivery, N07 finite lexical retrieval, N08 G1 closed-loop/subprocess recovery integration tests (docs/planning/g1-acceptance-record-v0.1.md), and N09 zero-dependency HostPort/ModelPort adapters, paste-only fallback, OpenClaw v2026.12.23 docs audit, and E15/E16 local probes (docs/integration/host-adapter.md); not an end-to-end local runtime, live OpenClaw Gateway plugin, or G2 real-model acceptance result."
+    "implementation_scope": "Core foundations, v1->v2 migrations (N02), N03 trusted-context/persistence services, N04 async operations/recovery runner, N05 report persistence/constrained Markdown renderer, N06 V0-V4 validation/controlled delivery, N07 finite lexical retrieval, N08 G1 closed-loop/subprocess recovery integration tests (docs/planning/g1-acceptance-record-v0.1.md), N09 zero-dependency HostPort/ModelPort adapters, paste-only fallback, OpenClaw v2026.12.23 docs audit, and E15/E16 local probes (docs/integration/host-adapter.md), plus N10 G2 15-task x 3-run local-stub evaluation harness, human fact-scoring/real-user trial aggregators, first-run CLI walkthrough script (research-core/test/e2e/), and G2 acceptance plan & dry-run record (docs/planning/g2-acceptance-plan-and-record-v0.1.md); not an end-to-end local runtime, live OpenClaw Gateway plugin, real-model 15x3 G2 pass, or real human first-run trial acceptance."
   },
   "planned_components": [
     "openclaw_adapter",
@@ -101,5 +102,5 @@
   ],
   "runtime_implemented": false,
   "automatic_installation": false,
-  "status_basis_commit": "cba50d8"
+  "status_basis_commit": "7874c1a"
 }

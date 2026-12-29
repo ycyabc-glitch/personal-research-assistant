@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务；N08 已补充覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试及执行回执；N09 已落地零依赖宿主/模型适配端口（`src/ports/{host,model}.ts`）、OpenClaw 官方能力核查记录与 E15/E16 本机探针测试（见下文）。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行，并经 N08 G1 集成测试与 N09 端口探针校验。真实 OpenClaw Gateway 插件加载与 G2 真实宿主 15×3 / 用户首用验收（N10）尚未完成，不能由当前测试推断完整本地运行或 G2 体验已验收。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务；N08 已补充覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试及执行回执；N09 已落地零依赖宿主/模型适配端口（`src/ports/{host,model}.ts`）、OpenClaw 官方能力核查记录与 E15/E16 本机探针测试；N10 已补充 `test/e2e/` G2 15×3 本地桩评测脚手架、人工逐事实评分/真实首用统计器与 E15 首用演练脚本（见下文）。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行，并经 N08 G1 集成测试、N09 端口探针与 N10 本地桩 15×3 干跑校验。真实 OpenClaw Gateway 插件加载、真实模型 15×3 实测、人工逐事实评分与真实用户首用试验尚未完成，不能由当前测试推断完整本地运行或 G2 正式验收通过。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块运行时零外部依赖，仅使用 Node 内置模块（包括 `node:sqlite` 与原生 `fetch`）；V2 语义复核与外部模型调用通过 `ModelPort` / `SemanticReviewProvider` 接入。实装 OpenClaw Gateway 插件包、向量/混合检索扩展与 G2 真实模型/用户首用验收（N10）尚未实现。
+- 当前模块运行时零外部依赖，仅使用 Node 内置模块（包括 `node:sqlite` 与原生 `fetch`）；V2 语义复核与外部模型调用通过 `ModelPort` / `SemanticReviewProvider` 接入。实装 OpenClaw Gateway 插件包、向量/混合检索扩展与 G2 真实宿主/真实模型/真实首用者正式验收尚未完成。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -241,4 +241,16 @@ const visible = listVisibleContentObjects(db, project.project_id);
 
 对应测试文件：`test/ports-n09.test.ts`（覆盖 E15、工具/权限/OpenClaw v2 守卫/A16、真实本机回环 HTTP `/stop` 取消与预算边界、E16-A 模型断连重连精确预算结算与 E16-B 宿主交付断连按原幂等键核对）及 `test/index.test.ts` 导出校验。
 
-边界说明：本机环境未安装 `openclaw` 或 `ollama`，目标机真实 OpenClaw Gateway 插件包验证（`openclaw plugins validate`）与 G2 真实模型 15×3 评测及用户首用记录（N10）尚未执行。
+边界说明：本机环境未安装 `openclaw` 或 `ollama`，目标机真实 OpenClaw Gateway 插件包验证（`openclaw plugins validate`）与真实模型实测尚未执行。
+
+## G2 评测脚手架与首用演练脚本（N10）
+
+`test/e2e/` 提供面向 [下一阶段实施方案 §10](../docs/planning/next-stage-research-loop-v0.1.md#10-可执行验收矩阵) G2 验收与 E02/E10/E12/E15/E16 的可执行评测脚手架、统计器与首用演练入口：
+
+- `test/e2e/g2-tasks.ts`：预固定的 15 项公开虚构评测任务集（阅读 5 项 `g2_read_01..05`、比较 5 项 `g2_cmp_01..05` 含组件甲 2.1 vs 组件乙 1.4、证据不足 5 项 `g2_insuff_01..05` 预期 `delivered_partial` + `Waiting`），全部使用 `*.example.invalid` 虚构 URI 与模拟文本。
+- `test/e2e/g2-harness.ts`：`runSingleG2Task`、`runG2BenchmarkSuite`、`summarizeG2BenchmarkReport`（报告成功率、错误引用数、完整/阶段交付数、失败分类、调用量/token 与 45 次中位数/p95 耗时并附小样本限制说明；无真实提供者账单口径时拒绝编造单价；`local_stub_dry_run` 强制保持 `g2_acceptance_eligible = false`）、`aggregateHumanFactScores`（硬拒绝任何 `rater_kind !== 'human'` 模型自评，精确报告事实分母与多评委分歧率）与 `buildFirstRunUserTrialSummary`（严格排除 `is_simulated_demo: true` 公开模拟演示，仅统计真实首用者记录）。
+- `test/e2e/first-run-script.mjs`：零依赖首用引导与配置加载 CLI（`node test/e2e/first-run-script.mjs --profile ../profiles/example.json --non-interactive`），校验 AssistantProfile 结构并如实输出 `profile_ready` / `needs_runtime_binding`（及 `--no-starter` 下的 `blocked_on_project_read`），绝不伪造 `runtime_configured` / `runtime_trial_passed`。
+- `test/e2e/g2-e2e.test.ts`：自动化端到端测试套件（被 `npm test` 自动纳入），覆盖 15×3 = 45 次本地回环桩完整干跑、E10/E12 负例失败归因与零错误交付、人工评分反自评与真实首用反演示替代、首用 CLI 真进程验证及 E16 TCP 断连后核对与精确预算一次结算。
+- 预固定评分表、本机 45 次干跑实测统计与目标机 G2 正式验收前置清单见 [G2 评测方案、本机干跑回执与待测边界](../docs/planning/g2-acceptance-plan-and-record-v0.1.md)。
+
+边界说明：本机 15×3 干跑运行于 `local_stub_dry_run`（本地回环 HTTP 桩），绝不等价于真实 OpenClaw 宿主、真实模型推理、人工逐事实评分或真实首用者试验结果；`PROJECT_MANIFEST.json` 的 `runtime_implemented` 与 `automatic_installation` 维持 `false`。
