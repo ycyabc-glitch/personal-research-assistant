@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务；N08 已补充覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试及执行回执（见下文）。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行，并经 N08 G1 集成测试在所测模拟资料与故障注入集内校验。OpenClaw 宿主适配与 G2 真实宿主体验验收（N09–N10）尚未完成，不能由 G1 工程测试推断完整本地运行或 G2 体验已验收。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务；N08 已补充覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试及执行回执；N09 已落地零依赖宿主/模型适配端口（`src/ports/{host,model}.ts`）、OpenClaw 官方能力核查记录与 E15/E16 本机探针测试（见下文）。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行，并经 N08 G1 集成测试与 N09 端口探针校验。真实 OpenClaw Gateway 插件加载与 G2 真实宿主 15×3 / 用户首用验收（N10）尚未完成，不能由当前测试推断完整本地运行或 G2 体验已验收。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、向量/混合检索扩展与 G2 真实宿主/用户首用验收（N09–N10）尚未实现。
+- 当前模块运行时零外部依赖，仅使用 Node 内置模块（包括 `node:sqlite` 与原生 `fetch`）；V2 语义复核与外部模型调用通过 `ModelPort` / `SemanticReviewProvider` 接入。实装 OpenClaw Gateway 插件包、向量/混合检索扩展与 G2 真实模型/用户首用验收（N10）尚未实现。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -225,4 +225,20 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `test/integration/recovery.test.ts`：覆盖 E05 全部 3 个崩溃窗口的真实 OS 子进程退出恢复（T1 后派发前 `process.exit(41)`、派发后调用前 `process.exit(42)` 同时覆盖 `source.ingest` 与 `report.validate`、T2 交付提交后响应前 `process.exit(43)`）、E06（取消后旧代次迟到提交拒绝与事后预算结算）、E07（`source.ingest` 与 `report.validate` 外部 `RESULT_UNKNOWN → reconciling`）、E12（预算与墙钟耗尽、`held_unknown` 保留与修订追加预算恢复）及 E14（真实 v1 旧库备份、幂等迁移、5 类缺口扫描、缺失材料拒绝假装恢复与写 v2 后禁止回滚）。
 - 完整执行记录、3 次连续复跑数据与检查边界见 [G1 工程闭环验收执行回执](../docs/planning/g1-acceptance-record-v0.1.md)。
 
-边界说明：G1 工程闭环测试仅在所测虚构资料集、故障注入集与本机 Node/SQLite 环境下成立，不等于真实模型质量评测或完整本地助理运行；OpenClaw 宿主适配（N09）与 G2 真实宿主 15×3 评测及用户首用验收（N10）尚未开始。
+边界说明：G1 工程闭环测试仅在所测虚构资料集、故障注入集与本机 Node/SQLite 环境下成立，不等于真实模型质量评测或完整本地助理运行。
+
+## 单一聊天宿主与模型适配端口（N09）
+
+`src/ports/` 落实 [单一聊天宿主与模型适配规范及能力核查记录](../docs/integration/host-adapter.md)（D-N03、E15、E16），并由 `src/index.ts` 公开再导出：
+
+- `src/ports/model.ts`：
+  - `ModelPort` 契约与零外部依赖的 `OpenAiCompatibleModelAdapter`（基于 Node 原生 `fetch` + `AbortController` + `X-Request-Id`/`X-Idempotency-Key`），对调用前预算耗尽与取消零外发拦截，对 4xx 明确失败与 408/429/5xx/TCP 断连/超时（`RESULT_UNKNOWN`）严格区分，维护 `getInvocationLedger()` 调用与错误账本，并提供 `reconcileInvocation(external_request_id)` 只读重连核对出口；
+  - `createModelPortSemanticReviewer`：将 `ModelPort` 桥接为 N06 `SemanticReviewProvider`（`provider_kind='model'`），强制拦截伪造 `method='human'`（A16），并将非 JSON 输出安全降级为 `unavailable` / `V2='not_run'`。
+- `src/ports/host.ts`：
+  - `validateAssistantProfileStructure`、`loadAssistantProfileInFreshSession` 与 `PasteOnlyChatHostAdapter`（E15 降级路径）：支持新会话粘贴 JSON 加载与 8 项结构/跨字段校验，如实产出并存状态（`profile_ready` / `conversation_trial_passed` + `blocked_on_project_read` / `needs_runtime_binding`），绝不伪造 `runtime_configured` / `runtime_trial_passed` 或本地执行；
+  - `ResearchCoreHostBridge`：对齐 OpenClaw `OpenClawPluginToolContext<2>`（支持 `assertInvocationCurrent` / `assertMemoryAudienceCurrent` 终检守卫、规避 OpenClaw `details` 顶层保留键冲突、`report.deliver` 原文直交 `source_reply`），仅从可信宿主身份与策略解析器构造 `RequestContext`、禁止 payload 上下文伪造与模型调用管理命令，并桥接宿主 `/stop`（`handleHostAbort`）至 `cancelResearchTaskService` + `SingleProcessRunner.notifyCancelled` + 在途 `AbortController`；
+  - `HttpHostBridgeClient`：面向真实 HTTP 断连响应丢失（E16）的重连重放与错误记账客户端。
+
+对应测试文件：`test/ports-n09.test.ts`（覆盖 E15、工具/权限/OpenClaw v2 守卫/A16、真实本机回环 HTTP `/stop` 取消与预算边界、E16-A 模型断连重连精确预算结算与 E16-B 宿主交付断连按原幂等键核对）及 `test/index.test.ts` 导出校验。
+
+边界说明：本机环境未安装 `openclaw` 或 `ollama`，目标机真实 OpenClaw Gateway 插件包验证（`openclaw plugins validate`）与 G2 真实模型 15×3 评测及用户首用记录（N10）尚未执行。
