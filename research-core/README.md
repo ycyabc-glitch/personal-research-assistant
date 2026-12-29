@@ -13,10 +13,10 @@ Research Core 的基础实现：把设计文档中已冻结的基础不变量落
 
 模块范围：
 
-- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务。详见下文各节。
-- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行。G1/G2 端到端集成验收（N08–N10）尚未完成，不能由单元测试推断端到端系统已验收。
+- P2 已实现 SQLite 存储、对象字典 DDL、内容对象库与资料摄入服务；P3/P4 已实现证据、依赖、快照及报告纯逻辑；P5 已实现操作记录与幂等模块；N02–N07 已落地 `v1 → v2` 迁移、授权上下文与研究对象服务、异步操作编排与单进程恢复、报告持久化与受约束 Markdown 渲染、V0–V4 分层验证与受控交付门禁，以及有限资料词项检索服务；N08 已补充覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试及执行回执（见下文）。
+- `verifyAnchor` 对传入块文本执行确定性文本校验；项目归属、版本链、访问授权与状态约束在存储层组合键/外键及服务层（N03–N07）中共同执行，并经 N08 G1 集成测试在所测模拟资料与故障注入集内校验。OpenClaw 宿主适配与 G2 真实宿主体验验收（N09–N10）尚未完成，不能由 G1 工程测试推断完整本地运行或 G2 体验已验收。
 - locator 结构、quality_flags 等结构约束以已建立的 [证据锚点 Schema](../contracts/schemas/evidence-anchor.schema.json) 为准；`src/types.ts` 提供代码类型镜像，类型声明不等于运行时 Schema 校验。
-- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、向量/混合检索扩展与 G1/G2 端到端验收（N08–N10）尚未实现。
+- 当前模块没有内置模型或网络调用，运行时使用 Node 内置模块（包括 `node:sqlite`）；V2 语义复核通过可插拔适配入口（`SemanticReviewProvider`）接入。OpenClaw 插件、向量/混合检索扩展与 G2 真实宿主/用户首用验收（N09–N10）尚未实现。
 
 契约关系：已建立的 [contracts/schemas/](../contracts/schemas/) 是结构校验权威，语义与接口约定见 [docs/contracts/](../docs/contracts/)。版本化设计文档用于追溯设计依据，当前实现状态以代码及本说明为准。
 
@@ -214,4 +214,15 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `searchEvidenceService`（`evidence.search`）：先执行项目、任务与资料集/固定版本读权与 `object_state='visible'` 权限前过滤（不透明拒绝显式越权/跨项目/已删除 `source_version_ids` 或 `parse_revision_ids`），多解析修订默认选取最新修订（支持显式 `parse_revision_ids` 与任务固定修订）；展示与落盘前在短事务内再次核对实时 `policy_epoch`、授权与非删除状态，失效候选立即丢弃或返回 `ACCESS_REVOKED`；向不可变 `retrieval_record` 仅写入已授权的 `allowed_source_version_ids` 与候选 ID/评分（不存正文、不存无权候选），并在幂等重放时复查实时授权与非删除状态（E09）。
 - `inspectRetrievalRecordService` / `listRetrievalRecordsService`：受控查询检索审计记录。
 
-对应测试文件：`test/services-n07.test.ts`（覆盖 E02、E13、A03、E09/D09/A18/A20 权限前过滤/零 IDF 侧信道/展示前并发撤权/重放阻断，以及 Schema、上限与墙钟预算校验）及 `test/index.test.ts` 导出校验。OpenClaw 适配与 G1/G2 端到端验收（N08–N10）尚未实现。
+对应测试文件：`test/services-n07.test.ts`（覆盖 E02、E13、A03、E09/D09/A18/A20 权限前过滤/零 IDF 侧信道/展示前并发撤权/重放阻断，以及 Schema、上限与墙钟预算校验）及 `test/index.test.ts` 导出校验。
+
+## G1 工程闭环验收测试（N08）
+
+`test/integration/` 通过公共桶出口 `src/index.ts` 端到端串联资料摄入、词项检索、锚点/结论/复核/快照、报告编排与受约束 Markdown 渲染、V0–V4 分层验证、12 步受控交付、重启恢复与 `v1 → v2` 迁移，覆盖 [下一阶段实施方案 §10](../docs/planning/next-stage-research-loop-v0.1.md#10-可执行验收矩阵) 中的 E01–E14：
+
+- `test/integration/fixtures/starter-comparison.ts`：严格对照 [公开模拟样例](../samples/STARTER.md) 与 [预期结果自检](../samples/expected-results.md) 的虚构资料夹具（组件甲 2.1 vs 组件乙 1.4，全部使用 `*.example.invalid` 虚构 URI 与模拟文本，不描述任何真实产品）。
+- `test/integration/research-loop.test.ts`：覆盖 E01（重复导入、同 URI 更新、同字节新解析配置不改绑旧引用）、E02（完整闭环 3 次独立确定性重复与 `partial_with_key_gaps` 阶段交付）、E03（错 quote、越界/非法码点 span、跨项目 ID 零泄漏）、E04（全链路幂等重放与 `IDEMPOTENCY_CONFLICT`）、E08（规格/复核/报告树/产物字节变动触发 `STALE_VALIDATION` 或硬阻断）、E09（多语料前过滤零 IDF 侧信道、检索中并发撤权、交付后快照撤回与删源阻断）、E10（V2/V3 `not_run` 绝不标 `passed`、缺关键缺口阻断、`reviewed` 不降级）、E11（HTML/特殊字符安全转义、单字符锚点篡改 V1 阻断、产物删改 V4 阻断）与 E13（同源转载独立来源链折叠 A12、N02 §9.4 形态 2 冲突呈现、A10 版本范围失配拦截）。
+- `test/integration/recovery.test.ts`：覆盖 E05 全部 3 个崩溃窗口的真实 OS 子进程退出恢复（T1 后派发前 `process.exit(41)`、派发后调用前 `process.exit(42)` 同时覆盖 `source.ingest` 与 `report.validate`、T2 交付提交后响应前 `process.exit(43)`）、E06（取消后旧代次迟到提交拒绝与事后预算结算）、E07（`source.ingest` 与 `report.validate` 外部 `RESULT_UNKNOWN → reconciling`）、E12（预算与墙钟耗尽、`held_unknown` 保留与修订追加预算恢复）及 E14（真实 v1 旧库备份、幂等迁移、5 类缺口扫描、缺失材料拒绝假装恢复与写 v2 后禁止回滚）。
+- 完整执行记录、3 次连续复跑数据与检查边界见 [G1 工程闭环验收执行回执](../docs/planning/g1-acceptance-record-v0.1.md)。
+
+边界说明：G1 工程闭环测试仅在所测虚构资料集、故障注入集与本机 Node/SQLite 环境下成立，不等于真实模型质量评测或完整本地助理运行；OpenClaw 宿主适配（N09）与 G2 真实宿主 15×3 评测及用户首用验收（N10）尚未开始。
