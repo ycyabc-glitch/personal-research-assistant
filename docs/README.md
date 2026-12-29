@@ -6,9 +6,9 @@
 
 ## 下一阶段实施方案
 
-[可恢复的研究闭环与聊天宿主接入 v0.1](planning/next-stage-research-loop-v0.1.md) 将当前模块连接为可验收任务，包含持久化补充、事务边界、V0–V4 验证、取消恢复、N01–N10 任务与 G1/G2 门槛。配套 [实施任务表](planning/next-stage-tasks-v0.1.csv) 保留立项时的规划基线；N08 工程闭环验收实测记录见 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md)，N09 OpenClaw 官方能力核查与宿主/模型适配规范见 [单一聊天宿主与模型适配规范及能力核查记录](integration/host-adapter.md)。
+[可恢复的研究闭环与聊天宿主接入 v0.1](planning/next-stage-research-loop-v0.1.md) 将当前模块连接为可验收任务，包含持久化补充、事务边界、V0–V4 验证、取消恢复、N01–N10 任务与 G1/G2 门槛。配套 [实施任务表](planning/next-stage-tasks-v0.1.csv) 保留立项时的规划基线；N08 工程闭环验收实测记录见 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md)，N09 OpenClaw 官方能力核查与宿主/模型适配规范见 [单一聊天宿主与模型适配规范及能力核查记录](integration/host-adapter.md)，N10 G2 15 项任务评测协议、本机回环桩干跑回执与待测边界见 [G2 评测方案、本机干跑回执与待测边界](planning/g2-acceptance-plan-and-record-v0.1.md)。
 
-G1 工程闭环测试与 N09 本机端口探针仅覆盖所测虚构资料与本机 Node/SQLite/回环 HTTP 环境，不表示目标机 OpenClaw Gateway 插件验证、G2 真实宿主 15×3 评测（N10）或完整本地运行已完成；不改写以下历史归档。
+G1 工程闭环测试、N09 本机端口探针与 N10 本地桩 15×3 干跑仅覆盖所测虚构资料与本机 Node/SQLite/回环 HTTP 环境，不表示目标机 OpenClaw Gateway 插件验证、真实模型 15×3 评测、人工逐事实评分、真实首用者试用或完整本地运行已完成；不改写以下历史归档。
 
 ## 建议阅读顺序
 

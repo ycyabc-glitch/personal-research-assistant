@@ -2,7 +2,7 @@
 
 通过普通聊天配置适合自己的研究与知识管理助理。
 
-**当前阶段：对话流程原型与研究内核基础实现。** 本仓库提供上手说明、配置 Schema、工作流模板、公开样例、P0 契约文档，以及资料存储与摄入、证据与报告逻辑、操作记录与幂等层的代码和测试。完整本地运行服务、图形化导入向导与 OpenClaw 适配尚未实现。
+**当前阶段：对话流程原型、研究内核服务与宿主/模型端口及 G2 评测脚手架。** 本仓库提供上手说明、配置 Schema、工作流模板、公开样例、P0/N02 契约文档、Research Core 持久化/异步恢复/验证交付/词项检索服务、N08 G1 工程闭环测试、N09 宿主与模型适配端口，以及 N10 首用演练脚本与 G2 15×3 评测脚手架。实装 OpenClaw Gateway 插件运行态、真实模型与人工评分的 G2 正式验收、真实首用者试用、完整本地运行服务及图形化导入向导尚未完成（`runtime_implemented: false`、`automatic_installation: false`）。
 
 ## 从这里开始
 
@@ -51,8 +51,8 @@
 | [workflows/research/](workflows/research/) | 资料阅读、技术比较、专题研究模板 |
 | [samples/STARTER.md](samples/STARTER.md) | 可直接复制的模拟资料与首个任务 |
 | [samples/expected-results.md](samples/expected-results.md) | 样例预期结果与自检对照 |
-| [contracts/](contracts/) | P0 契约冻结：锚点 Schema、对象字典、错误码与接口清单 |
-| [research-core/](research-core/) | 引用校验、资料存储与摄入、证据与报告逻辑、操作记录与幂等层及测试 |
+| [contracts/](contracts/) | P0 与 N02 契约冻结：锚点、任务规格、服务信封、报告树、引用清单与验证 Schema |
+| [research-core/](research-core/) | 研究内核基础/核心服务（N01–N07）、G1 闭环测试（N08）、宿主/模型端口（N09）与 G2 评测脚手架/首用脚本（N10） |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 产品边界、研究内核和实施路线 |
 | [docs/README.md](docs/README.md) | 全部架构、30 天计划、完整蓝图与研究资料索引 |
 | [docs/design/](docs/design/) | 设计文档 v0.1–v0.3 归档全文 |
@@ -60,8 +60,12 @@
 
 ## 下一步
 
-实施方案见 [下一阶段：可恢复的研究闭环与聊天宿主接入](docs/planning/next-stage-research-loop-v0.1.md) 和 [N01–N10 任务表](docs/planning/next-stage-tasks-v0.1.csv)。先完成持久化与接口设计，再验收工程闭环（G1）及真实聊天宿主体验（G2）；当前为方案阶段。
+实施方案见 [下一阶段：可恢复的研究闭环与聊天宿主接入](docs/planning/next-stage-research-loop-v0.1.md) 和 [N01–N10 任务表](docs/planning/next-stage-tasks-v0.1.csv)。当前已完成并有实测回执的阶段：
 
-配置 Schema、三个工作流模板与 P0 契约文档已就位，P2–P4 的存储、资料及纯逻辑模块和 P5 操作记录与幂等模块已有实现。接下来：邀请首用者检验对话上手流程；验证 OpenClaw 适配（P1）；补齐证据逻辑的存储接线、验证服务与检索服务，连接操作恢复流程，完成“资料导入 → 证据 → 带引用报告”的端到端验收。基础模块存在及其测试文件齐备，不等于完整工作包或本地运行已验收。
+- **研究内核服务与 G1 工程闭环（N01–N08）**：已完成持久化服务、异步恢复、受约束 Markdown 渲染、V0–V4 验证交付、权限前过滤词项检索与覆盖 E01–E14 的集成/进程退出恢复测试，见 [G1 工程闭环验收执行回执](docs/planning/g1-acceptance-record-v0.1.md)。
+- **单一聊天宿主/模型适配端口与 OpenClaw 官方能力核查（N09）**：已完成零依赖 `HostPort`/`ModelPort`、纯文本粘贴降级与本机回环 E15/E16 探针，见 [宿主与模型适配规范及能力核查记录](docs/integration/host-adapter.md)。
+- **G2 评测脚手架与首用演练脚本（N10 本地干跑）**：已完成 15 项公开虚构任务集、15×3 统计驱动、人工评分反自评与首用记录反演示替代校验，以及 E15 首用 CLI 脚本（`research-core/test/e2e/`），详见 [G2 评测方案、本机干跑回执与待测边界](docs/planning/g2-acceptance-plan-and-record-v0.1.md)。
+
+**仍待目标环境完成的正式验收项（完成前 `PROJECT_MANIFEST.json` 的 `runtime_implemented` 与 `automatic_installation` 保持 `false`）**：在具备真实 OpenClaw Gateway 的目标机上完成插件包加载与真实模型 15×3 实测、由人工按事实逐条完成语义支持评分与分歧统计，并邀请真实首用试用者验证上手流程与状态理解度。本机干跑与基础模块测试不等于完整本地运行或 G2 正式验收通过。
 
 欢迎通过 Issues 反馈上手中断的位置、希望改善的工作流和配置迁移需求。请使用模拟资料描述问题，不在公开 Issue 中附上凭据或私人文档。
