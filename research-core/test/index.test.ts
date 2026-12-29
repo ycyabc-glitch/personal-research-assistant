@@ -127,6 +127,16 @@ test('N01：src/index.ts 公开导出 operations 与 migrations 全部符号', (
     'searchEvidenceService',
     'inspectRetrievalRecordService',
     'listRetrievalRecordsService',
+    // N09 host & model adapter ports
+    'normalizeModelTokenUsage',
+    'modelUsageToBudgetTotals',
+    'OpenAiCompatibleModelAdapter',
+    'createModelPortSemanticReviewer',
+    'validateAssistantProfileStructure',
+    'loadAssistantProfileInFreshSession',
+    'PasteOnlyChatHostAdapter',
+    'ResearchCoreHostBridge',
+    'HttpHostBridgeClient',
   ];
   for (const name of expectedFunctions) {
     assert.equal(typeof core[name], 'function', `src/index.ts 应导出函数 ${String(name)}`);

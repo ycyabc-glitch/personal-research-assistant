@@ -6,8 +6,9 @@
 // N04 异步操作编排、取消、预算与单进程恢复服务（operations/runner）、
 // 以及 N05 报告对象存储、受约束 Markdown 渲染与重启恢复查询服务（render/markdown、services/reports）、
 // N06 V0–V4 分层验证、政策与复核适配入口及受控交付门禁服务（services/validation、services/delivery）、
-// 以及 N07 有限资料词项检索与审计服务（services/retrieval）；N08 G1 工程闭环验收测试位于 test/integration/。
-// 不含 OpenClaw 宿主适配与 G2 真实宿主体验验收（N09–N10）。
+// 以及 N07 有限资料词项检索与审计服务（services/retrieval）；N08 G1 工程闭环验收测试位于 test/integration/；
+// N09 单一聊天宿主与模型适配端口（ports/host、ports/model）。
+// 不含实装 OpenClaw Gateway 运行态与 G2 真实宿主 15×3 / 用户首用验收（N10）。
 
 export * from './errors.ts';
 export * from './hash.ts';
@@ -28,3 +29,4 @@ export * from './migrations/index.ts';
 export * from './persistence/index.ts';
 export * from './render/index.ts';
 export * from './services/index.ts';
+export * from './ports/index.ts';

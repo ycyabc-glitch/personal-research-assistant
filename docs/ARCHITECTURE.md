@@ -32,7 +32,7 @@ flowchart TB
     V --> A["报告、引用与修订记录"]
 ```
 
-图展示目标架构及模块之间的关系。Research Core 已有基础与核心服务实现：资料存储与摄入、引用校验、证据/报告纯逻辑、操作记录与幂等模块、数据库 v1→v2 迁移、N03 研究对象持久化服务、N04 异步编排与单进程恢复、N05 报告持久化与受约束 Markdown 渲染、N06 V0–V4 分层验证与受控交付门禁、N07 有限资料词项检索，以及 N08 覆盖 E01–E14 的 G1 工程闭环与真实进程退出恢复集成测试。OpenClaw 适配与 G2 真实宿主体验验收（N09–N10）尚未完成，不能据此宣称端到端本地运行就绪。
+图展示目标架构及模块之间的关系。Research Core 已有基础与核心服务实现：资料存储与摄入、引用校验、证据/报告纯逻辑、操作记录与幂等模块、数据库 v1→v2 迁移、N03 研究对象持久化服务、N04 异步编排与单进程恢复、N05 报告持久化与受约束 Markdown 渲染、N06 V0–V4 分层验证与受控交付门禁、N07 有限资料词项检索、N08 G1 工程闭环与进程恢复集成测试，以及 N09 单一聊天宿主/模型适配端口（`src/ports/`）与 OpenClaw 官方能力核查记录。实装 OpenClaw Gateway 插件运行态与 G2 真实模型/用户首用验收（N10）尚未完成，不能据此宣称端到端本地运行就绪。
 
 ## 研究内核的关键约束
 
@@ -54,7 +54,7 @@ flowchart TB
 | V3 | 研究问题覆盖、冲突、来源独立性与缺口 |
 | V4 | 产物存在性、内容身份与渲染完整性 |
 
-V0–V4 分层验证引擎、9 键输入绑定与交付前 12 步短事务门禁已在 Research Core N06 中实现（V2 语义检查通过 `SemanticReviewProvider` 适配入口接入，未接入真实模型与宿主运行）。结构检查不能证明来源真实，模型辅助检查也不等于人工审阅。报告分别记录交付完整程度与复核方式。
+V0–V4 分层验证引擎、9 键输入绑定与交付前 12 步短事务门禁已在 Research Core N06 中实现（V2 语义检查经 N09 `ModelPort` / `SemanticReviewProvider` 适配桥接，未在真实外部模型与 OpenClaw Gateway 上完成 G2 评测）。结构检查不能证明来源真实，模型辅助检查也不等于人工审阅。报告分别记录交付完整程度与复核方式。
 
 ## 实施顺序
 
@@ -70,19 +70,19 @@ V0–V4 分层验证引擎、9 键输入绑定与交付前 12 步短事务门禁
 
 ## 当前实现状态
 
-以下状态以主分支基线提交 `a20abe6cd82b2491b65247e7097c3cb6d3adfb2d`（叠加本轮 N08 G1 工程闭环验收测试与回执）为核对依据。实施顺序是产品路线；P0–P5 是详细设计中的工作包编号，两者不一一对应。
+以下状态以主分支基线提交 `cba50d81dc7fdc9a502805e84448e2cebf1c9293`（叠加本轮 N09 宿主/模型适配端口与 OpenClaw 能力核查）为核对依据。实施顺序是产品路线；P0–P5 是详细设计中的工作包编号，两者不一一对应。
 
 | 范围 | 已有实现或材料 | 尚未完成的边界 |
 | --- | --- | --- |
 | 对话原型与 P0 | 首页、配置 Schema 与校验脚本、公开样例、三个工作流模板、契约文档 | 真实首用试验仍需实际执行记录 |
-| P1：宿主适配 | 架构与接口设计 | OpenClaw 身份、工具边界、取消与恢复的适配验证（N09） |
+| P1 / N09：宿主与模型适配 | [宿主与模型适配规范及 OpenClaw 能力核查](integration/host-adapter.md)（已核查 `openclaw v2026.12.23` 文档与 API 限制）；`research-core/src/ports/{host,model}.ts`（`ResearchCoreHostBridge`、`PasteOnlyChatHostAdapter`、`OpenAiCompatibleModelAdapter`、`HttpHostBridgeClient`、`createModelPortSemanticReviewer`）及 E15/E16 本机回环探针测试（`test/ports-n09.test.ts`） | 目标机真实 OpenClaw Gateway 插件包验证（`openclaw plugins validate`）与真实模型凭据接入 |
 | P2：存储与资料层 | SQLite DDL、内容对象库、资料摄入；测试含 A01–A03 与临时对象处理 | 不含网页获取器、文档解析器或图形化导入向导；摄入接收调用方提供的字节与解析块 |
-| P3/P4 与 N03/N05/N06 服务接线 | 引用校验、确定性序列化、结论修订、依赖检查、快照封存、报告树与引用清单纯逻辑（含 `validateReportTreeSchema` 与 N02 §9.4 `ConflictNode` 双形态）；N03 可信上下文鉴权、任务/政策/证据/复核/快照持久化服务；N05 报告内容对象持久化（写一次 `artifact_object_id`）、受约束确定性 Markdown 渲染与重启读回核验；N06 V0–V4 分层验证引擎（含 `SemanticReviewProvider` 适配入口与 9 键 `input_hashes`）及 `report.deliver` 12 步短事务门禁与不可变 `delivery_receipt` | 真实模型语义复核接入与 G2 真实宿主体验验收（N09–N10） |
-| P5 与 N02/N04 迁移和恢复层 | `operations.ts`（含 `*InTx` 原语与 v2 引用保护）、`src/migrations/`（`v1 → v2` 增量表/触发器、备份核验、旧库扫描与修订号规范映射）及 `src/services/{operations,runner}.ts`（T1/T2 原子提交、取消/修订代次失效、预算与墙钟控制、结果未知核对与单进程重启恢复），均已由 `src/index.ts` 再导出 | 宿主适配与 G2 真实宿主体验验收（N09–N10） |
-| 检索（N07）与 G1 工程闭环验收（N08） | `src/services/retrieval.ts`（`evidence.search` 权限前过滤、中英混写/版本号/数字单位词项 BM25、展示前 `policy_epoch` 与非删除复查、不可变 `retrieval_record` 审计）；`research-core/test/integration/`（覆盖 E01–E14 公开模拟样例闭环、3 次确定性重复、硬约束负例与 E05 真实子进程退出恢复）及 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md) | 向量/混合检索扩展、OpenClaw 宿主适配（N09）、G2 15×3 真实模型评测与首用体验（N10）、本地运行绑定、安装包与图形化界面 |
+| P3/P4 与 N03/N05/N06 服务接线 | 引用校验、确定性序列化、结论修订、依赖检查、快照封存、报告树与引用清单纯逻辑（含 `validateReportTreeSchema` 与 N02 §9.4 `ConflictNode` 双形态）；N03 可信上下文鉴权、任务/政策/证据/复核/快照持久化服务；N05 报告内容对象持久化（写一次 `artifact_object_id`）、受约束确定性 Markdown 渲染与重启读回核验；N06 V0–V4 分层验证引擎（含 `SemanticReviewProvider` 适配入口与 9 键 `input_hashes`）及 `report.deliver` 12 步短事务门禁与不可变 `delivery_receipt` | 真实外部模型语义复核评测与 G2 体验验收（N10） |
+| P5 与 N02/N04 迁移和恢复层 | `operations.ts`（含 `*InTx` 原语与 v2 引用保护）、`src/migrations/`（`v1 → v2` 增量表/触发器、备份核验、旧库扫描与修订号规范映射）及 `src/services/{operations,runner}.ts`（T1/T2 原子提交、取消/修订代次失效、预算与墙钟控制、结果未知核对与单进程重启恢复），均已由 `src/index.ts` 再导出 | 目标机真实 OpenClaw Gateway 运行与 G2 体验验收（N10） |
+| 检索（N07）与 G1 工程闭环验收（N08） | `src/services/retrieval.ts`（`evidence.search` 权限前过滤、中英混写/版本号/数字单位词项 BM25、展示前 `policy_epoch` 与非删除复查、不可变 `retrieval_record` 审计）；`research-core/test/integration/`（覆盖 E01–E14 公开模拟样例闭环、3 次确定性重复、硬约束负例与 E05 真实子进程退出恢复）及 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md) | 向量/混合检索扩展、G2 15×3 真实模型评测与首用体验（N10）、本地运行绑定、安装包与图形化界面 |
 
 实现细节与测试入口见 [研究内核说明](../research-core/README.md)，机器可读状态见 [项目清单](../PROJECT_MANIFEST.json)。测试文件覆盖范围与实际运行通过情况应分开记录。
 
 ## 实现边界
 
-配置 Schema、数据库 DDL、存储与资料摄入服务、研究纯逻辑、操作记录模块、N02–N07 服务层（迁移、研究对象、异步编排/恢复、报告存储/受约束渲染、V0–V4 验证/受控交付门禁、有限词项检索）及 N08 G1 工程闭环与进程恢复集成测试已有实现；这些模块不构成完整本地助理。OpenClaw 插件、真实模型/网页适配、G2 真实宿主与用户首用验收（N09–N10）、安装包和图形化界面尚未实现。当前状态不提供端到端运行、完整离线能力或真实模型性能验收结论。
+配置 Schema、数据库 DDL、存储与资料摄入服务、研究纯逻辑、操作记录模块、N02–N07 服务层、N08 G1 工程闭环与进程恢复集成测试，以及 N09 单一宿主/模型适配端口（含纯文本粘贴降级与 E15/E16 本机探针）与 OpenClaw 能力核查已有实现；这些模块不构成完整本地助理。实装 OpenClaw Gateway 插件运行态、真实模型与网页适配、G2 15×3 评测与用户首用验收（N10）、安装包和图形化界面尚未实现。当前状态不提供端到端运行、完整离线能力或真实模型性能验收结论。
