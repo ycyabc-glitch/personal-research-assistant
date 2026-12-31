@@ -70,19 +70,19 @@ V0–V4 分层验证引擎、9 键输入绑定与交付前 12 步短事务门禁
 
 ## 当前实现状态
 
-以下状态以主分支基线提交 `7874c1a0e9a99eebefdebab0d435e84c3bff494d`（叠加本轮 N10 G2 评测脚手架、首用脚本与状态同步）为核对依据。实施顺序是产品路线；P0–P5 是详细设计中的工作包编号，两者不一一对应。
+以下状态以主分支基线提交 `d7b1b43`（叠加本轮薄 OpenClaw 插件壳层与目标机 G2 CLI 运行器）为核对依据。实施顺序是产品路线；P0–P5 是详细设计中的工作包编号，两者不一一对应。
 
 | 范围 | 已有实现或材料 | 尚未完成的边界 |
 | --- | --- | --- |
 | 对话原型与 P0 | 首页、配置 Schema 与校验脚本、公开样例、三个工作流模板、契约文档 | 真实首用试验仍需实际执行记录 |
-| P1 / N09：宿主与模型适配 | [宿主与模型适配规范及 OpenClaw 能力核查](integration/host-adapter.md)（已核查 `openclaw v2026.12.23` 文档与 API 限制）；`research-core/src/ports/{host,model}.ts`（`ResearchCoreHostBridge`、`PasteOnlyChatHostAdapter`、`OpenAiCompatibleModelAdapter`、`HttpHostBridgeClient`、`createModelPortSemanticReviewer`）及 E15/E16 本机回环探针测试（`test/ports-n09.test.ts`） | 目标机真实 OpenClaw Gateway 插件包验证（`openclaw plugins validate`）与真实模型凭据接入 |
+| P1 / N09+：宿主与模型适配及 OpenClaw 插件壳层 | [宿主与模型适配规范及 OpenClaw 能力核查](integration/host-adapter.md)（已核查 `openclaw v2026.12.23` 文档与 API 限制）；`research-core/src/ports/{host,model}.ts` 及 E15/E16 本机探针；[薄 OpenClaw 插件壳层](../packages/openclaw-plugin/README.md)（`openclaw.plugin.json`、15 工具 `contextVersion: 2` 工厂、ALS 快照终检守卫、保留键规避、`sourceReply` 直交、`command:stop`/关机 Hook 与模拟宿主契约探针 `test/openclaw-plugin.test.ts`） | 目标机真实 OpenClaw Gateway 编译与 `openclaw plugins validate` 验证、真实模型凭据接入 |
 | P2：存储与资料层 | SQLite DDL、内容对象库、资料摄入；测试含 A01–A03 与临时对象处理 | 不含网页获取器、文档解析器或图形化导入向导；摄入接收调用方提供的字节与解析块 |
 | P3/P4 与 N03/N05/N06 服务接线 | 引用校验、确定性序列化、结论修订、依赖检查、快照封存、报告树与引用清单纯逻辑（含 `validateReportTreeSchema` 与 N02 §9.4 `ConflictNode` 双形态）；N03 可信上下文鉴权、任务/政策/证据/复核/快照持久化服务；N05 报告内容对象持久化（写一次 `artifact_object_id`）、受约束确定性 Markdown 渲染与重启读回核验；N06 V0–V4 分层验证引擎（含 `SemanticReviewProvider` 适配入口与 9 键 `input_hashes`）及 `report.deliver` 12 步短事务门禁与不可变 `delivery_receipt` | 真实外部模型语义复核评测与人工逐事实评分（G2 正式验收） |
 | P5 与 N02/N04 迁移和恢复层 | `operations.ts`（含 `*InTx` 原语与 v2 引用保护）、`src/migrations/`（`v1 → v2` 增量表/触发器、备份核验、旧库扫描与修订号规范映射）及 `src/services/{operations,runner}.ts`（T1/T2 原子提交、取消/修订代次失效、预算与墙钟控制、结果未知核对与单进程重启恢复），均已由 `src/index.ts` 再导出 | 目标机真实 OpenClaw Gateway 运行与 G2 正式验收 |
-| 检索（N07）、G1 验收（N08）与 G2 评测脚手架（N10） | `src/services/retrieval.ts`（`evidence.search` 权限前过滤、词项 BM25、展示前实时复查与不可变 `retrieval_record`）；`research-core/test/integration/`（E01–E14 与 E05 子进程退出恢复）及 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md)；`research-core/test/e2e/`（15 项固定公开虚构任务集、15×3 评测与统计驱动、人工逐事实评分反自评校验、真实首用者反演示替代统计器与 E15 首用 CLI 脚本）及 [G2 评测方案、本机干跑回执与待测边界](planning/g2-acceptance-plan-and-record-v0.1.md) | 向量/混合检索扩展、目标机真实 OpenClaw + 真实模型 15×3 实测、人工逐事实评分、真实首用者试用、本地运行绑定、安装包与图形化界面 |
+| 检索（N07）、G1 验收（N08）与 G2 评测脚手架（N10+） | `src/services/retrieval.ts`（`evidence.search` 权限前过滤、词项 BM25、展示前实时复查与不可变 `retrieval_record`）；`research-core/test/integration/`（E01–E14 与 E05 子进程退出恢复）及 [G1 工程闭环验收执行回执](planning/g1-acceptance-record-v0.1.md)；`research-core/test/e2e/`（15 项固定公开虚构任务集、15×3 评测与统计驱动、人工逐事实评分反自评校验、真实首用者反演示替代统计器、E15 首用 CLI 脚本与目标机 G2 评测/汇总 CLI `run-g2-live.mjs`）及 [G2 评测方案、本机干跑回执与待测边界](planning/g2-acceptance-plan-and-record-v0.1.md) | 向量/混合检索扩展、目标机真实 OpenClaw + 真实模型 15×3 实测、人工逐事实评分、真实首用者试用、本地运行绑定、安装包与图形化界面 |
 
 实现细节与测试入口见 [研究内核说明](../research-core/README.md)，机器可读状态见 [项目清单](../PROJECT_MANIFEST.json)。测试文件覆盖范围与实际运行通过情况应分开记录。
 
 ## 实现边界
 
-配置 Schema、数据库 DDL、存储与资料摄入服务、研究纯逻辑、操作记录模块、N02–N07 服务层、N08 G1 工程闭环与进程恢复集成测试、N09 单一宿主/模型适配端口（含纯文本粘贴降级与 E15/E16 本机探针）与 OpenClaw 能力核查，以及 N10 G2 15×3 本地桩评测脚手架与首用演练脚本已有实现；这些模块不构成完整本地助理或 G2 正式验收通过。实装 OpenClaw Gateway 插件运行态、真实模型 15×3 评测、人工逐事实评分、真实用户首用试验、网页适配、安装包和图形化界面尚未完成。当前状态不提供端到端运行、完整离线能力或真实模型性能验收结论。
+配置 Schema、数据库 DDL、存储与资料摄入服务、研究纯逻辑、操作记录模块、N02–N07 服务层、N08 G1 工程闭环与进程恢复集成测试、N09 单一宿主/模型适配端口（含纯文本粘贴降级与 E15/E16 本机探针）、薄 OpenClaw 插件包壳层（模拟 v2 契约探针已通过），以及 N10 G2 15×3 评测脚手架、首用脚本与目标机 G2 CLI 运行器已有实现；这些模块不构成完整本地助理或 G2 正式验收通过。目标机真实 OpenClaw Gateway 插件校验与部署、真实模型 15×3 评测、人工逐事实评分、真实用户首用试验、网页适配、安装包和图形化界面尚未完成。当前状态不提供端到端运行、完整离线能力或真实模型性能验收结论。

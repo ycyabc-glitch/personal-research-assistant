@@ -6,8 +6,8 @@
 //     断言中明确校验 g2_acceptance_eligible === false。
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -60,6 +60,7 @@ import { G2_BENCHMARK_TASKS } from './g2-tasks.ts';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const FIRST_RUN_SCRIPT_PATH = resolve(TEST_DIR, 'first-run-script.mjs');
+const RUN_G2_LIVE_SCRIPT_PATH = resolve(TEST_DIR, 'run-g2-live.mjs');
 const REPO_ROOT = resolve(TEST_DIR, '..', '..', '..');
 const EXAMPLE_PROFILE_PATH = resolve(REPO_ROOT, 'profiles', 'example.json');
 
@@ -859,3 +860,314 @@ test('N10-4 (E15 首用脚本 + E16 断连核对)：首用 CLI 状态诚实且�
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Test 5 (N10+ 目标机 G2 CLI 运行器与聚合工具验证)
+// ---------------------------------------------------------------------------
+
+async function runCliAsync(
+  scriptPath: string,
+  args: readonly string[],
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveOut, rejectOut) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
+      cwd: opts.cwd ?? REPO_ROOT,
+      env: opts.env ?? process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
+    child.once('error', rejectOut);
+    child.once('close', (code) => {
+      resolveOut({
+        status: code,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    });
+  });
+}
+
+test('N10-5（目标机 G2 CLI 运行器与汇总器）：拦截明文 --api-key、导出 4 类产物、聚合硬拒模型自评、排除演示且 --api-key-env 零回显', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'pra-n10-g2cli-'));
+  const outDir = join(workDir, 'dry-out');
+
+  try {
+    // 1) 安全规则：禁止通过 --api-key 传入明文密钥
+    const secretFlagRun = await runCliAsync(RUN_G2_LIVE_SCRIPT_PATH, [
+      '--mode',
+      'live_real_model',
+      '--api-key',
+      'sk-never-allow',
+    ]);
+    assert.equal(secretFlagRun.status, 2);
+    assert.ok(secretFlagRun.stderr.includes('--api-key-env'));
+
+    // 2) 本地桩烟雾运行（3 类各 1 任务 × 1 次），导出 4 类结构化文件
+    const dryRun = await runCliAsync(RUN_G2_LIVE_SCRIPT_PATH, [
+      '--mode',
+      'local_stub_dry_run',
+      '--tasks',
+      'g2_read_01,g2_cmp_01,g2_insuff_01',
+      '--runs-per-task',
+      '1',
+      '--out-dir',
+      outDir,
+      '--json',
+    ]);
+    assert.equal(dryRun.status, 0, `dry-run CLI 失败：stderr=${dryRun.stderr}`);
+    const parsedDry = JSON.parse(dryRun.stdout) as {
+      ok: boolean;
+      summary: {
+        total_runs: number;
+        delivered_complete_count: number;
+        delivered_partial_count: number;
+        g2_acceptance_eligible: boolean;
+      };
+      artifacts: {
+        runs_file: string;
+        summary_file: string;
+        human_scoring_template_file: string;
+        first_run_trials_template_file: string;
+      };
+    };
+    assert.equal(parsedDry.ok, true);
+    assert.equal(parsedDry.summary.total_runs, 3);
+    assert.equal(parsedDry.summary.delivered_complete_count, 2);
+    assert.equal(parsedDry.summary.delivered_partial_count, 1);
+    assert.equal(parsedDry.summary.g2_acceptance_eligible, false);
+    assert.equal(existsSync(parsedDry.artifacts.runs_file), true);
+    assert.equal(existsSync(parsedDry.artifacts.summary_file), true);
+    assert.equal(existsSync(parsedDry.artifacts.human_scoring_template_file), true);
+    assert.equal(existsSync(parsedDry.artifacts.first_run_trials_template_file), true);
+
+    const scoringTemplate = JSON.parse(
+      readFileSync(parsedDry.artifacts.human_scoring_template_file, 'utf8'),
+    ) as { total_facts: number; scores: Array<{ fact_id: string; task_id: string; rater_kind: string }> };
+    assert.ok(scoringTemplate.total_facts >= 5);
+    assert.equal(scoringTemplate.scores[0].rater_kind, 'human');
+
+    // 3) --aggregate-only 硬拒包含 rater_kind='model' 的模型自评文件
+    const badScoresPath = join(workDir, 'bad-model-scores.json');
+    writeFileSync(
+      badScoresPath,
+      JSON.stringify([
+        {
+          fact_id: scoringTemplate.scores[0].fact_id,
+          task_id: scoringTemplate.scores[0].task_id,
+          rater_id: 'llm-judge',
+          rater_kind: 'model',
+          verdict: 'supported',
+          scored_at: '2026-12-31T01:00:00Z',
+        },
+      ]),
+      'utf8',
+    );
+    const aggReject = await runCliAsync(RUN_G2_LIVE_SCRIPT_PATH, [
+      '--aggregate-only',
+      '--runs-file',
+      parsedDry.artifacts.runs_file,
+      '--scores-file',
+      badScoresPath,
+      '--json',
+    ]);
+    assert.equal(aggReject.status, 1);
+    const parsedReject = JSON.parse(aggReject.stdout) as {
+      ok: boolean;
+      error: { code: string; details: { reason: string } };
+    };
+    assert.equal(parsedReject.ok, false);
+    assert.equal(parsedReject.error.code, VALIDATION_BLOCKED);
+    assert.equal(parsedReject.error.details.reason, 'model_self_evaluation_forbidden');
+
+    // 4) --aggregate-only 正常聚合双人人工评分 + 混合真实/模拟首用者 + 真实账单口径
+    const goodScoresPath = join(workDir, 'human-scores.json');
+    const firstFact = scoringTemplate.scores[0];
+    const secondFact = scoringTemplate.scores[1];
+    writeFileSync(
+      goodScoresPath,
+      JSON.stringify({
+        scores: [
+          {
+            fact_id: firstFact.fact_id,
+            task_id: firstFact.task_id,
+            rater_id: 'human_1',
+            rater_kind: 'human',
+            verdict: 'supported',
+            scored_at: '2026-12-31T01:05:00Z',
+          },
+          {
+            fact_id: firstFact.fact_id,
+            task_id: firstFact.task_id,
+            rater_id: 'human_2',
+            rater_kind: 'human',
+            verdict: 'supported',
+            scored_at: '2026-12-31T01:06:00Z',
+          },
+          {
+            fact_id: secondFact.fact_id,
+            task_id: secondFact.task_id,
+            rater_id: 'human_1',
+            rater_kind: 'human',
+            verdict: 'supported',
+            scored_at: '2026-12-31T01:07:00Z',
+          },
+          {
+            fact_id: secondFact.fact_id,
+            task_id: secondFact.task_id,
+            rater_id: 'human_2',
+            rater_kind: 'human',
+            verdict: 'partially_supported',
+            scored_at: '2026-12-31T01:08:00Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const trialsPath = join(workDir, 'trials.json');
+    writeFileSync(
+      trialsPath,
+      JSON.stringify({
+        sessions: [
+          {
+            participant_id: 'demo_ignored',
+            is_simulated_demo: true,
+            host_name: 'stub',
+            completed_workflow: true,
+            understood_completion_states: true,
+            understood_evidence_gaps: true,
+            duration_minutes: 2,
+            confusion_or_failure_notes: [],
+            recorded_at: '2026-12-31T01:09:00Z',
+          },
+          {
+            participant_id: 'real_trial_1',
+            is_simulated_demo: false,
+            host_name: 'openclaw',
+            completed_workflow: true,
+            understood_completion_states: true,
+            understood_evidence_gaps: true,
+            duration_minutes: 14,
+            confusion_or_failure_notes: [],
+            recorded_at: '2026-12-31T01:10:00Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const finalSummaryPath = join(workDir, 'final-summary.json');
+    const aggOk = await runCliAsync(RUN_G2_LIVE_SCRIPT_PATH, [
+      '--aggregate-only',
+      '--runs-file',
+      parsedDry.artifacts.runs_file,
+      '--scores-file',
+      goodScoresPath,
+      '--trials-file',
+      trialsPath,
+      '--billed-usd',
+      '0.15',
+      '--billing-source',
+      'test_provider_invoice',
+      '--out-file',
+      finalSummaryPath,
+      '--json',
+    ]);
+    assert.equal(aggOk.status, 0, `aggregate-only 失败：stderr=${aggOk.stderr}`);
+    const parsedAgg = JSON.parse(aggOk.stdout) as {
+      ok: boolean;
+      summary: {
+        cost_summary: { billed_cost_available: boolean; total_cost_usd: number };
+        human_scoring_summary: { total_facts_scored: number; disagreement_count: number; disagreement_rate: number };
+        first_run_trial_summary: { real_participant_count: number; excluded_simulated_demo_count: number };
+        g2_acceptance_eligible: boolean;
+      };
+    };
+    assert.equal(parsedAgg.ok, true);
+    assert.equal(parsedAgg.summary.cost_summary.billed_cost_available, true);
+    assert.equal(parsedAgg.summary.cost_summary.total_cost_usd, 0.15);
+    assert.equal(parsedAgg.summary.human_scoring_summary.total_facts_scored, 2);
+    assert.equal(parsedAgg.summary.human_scoring_summary.disagreement_count, 1);
+    assert.equal(parsedAgg.summary.human_scoring_summary.disagreement_rate, 0.5);
+    assert.equal(parsedAgg.summary.first_run_trial_summary.real_participant_count, 1);
+    assert.equal(parsedAgg.summary.first_run_trial_summary.excluded_simulated_demo_count, 1);
+    assert.equal(parsedAgg.summary.g2_acceptance_eligible, false);
+    assert.equal(existsSync(finalSummaryPath), true);
+
+    // 5) live_real_model 模式经 --api-key-env 读取凭据发送 Authorization 头，且绝不在输出中回显密钥
+    const testSecret = 'pra_ephemeral_test_token_do_not_echo';
+    let seenAuthHeader: string | undefined;
+    const mockLiveServer = await startLocalHttpServer(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        await readTextBody(req);
+        seenAuthHeader = req.headers.authorization;
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'live_mock_1',
+            model: 'mock-live-model',
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { content: JSON.stringify({ status: 'completed', findings: [] }) },
+              },
+            ],
+            usage: { prompt_tokens: 310, completion_tokens: 24 },
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+
+    try {
+      const liveRun = await runCliAsync(
+        RUN_G2_LIVE_SCRIPT_PATH,
+        [
+          '--mode',
+          'live_real_model',
+          '--base-url',
+          `${mockLiveServer.baseUrl}/v1`,
+          '--model',
+          'mock-live-model',
+          '--api-key-env',
+          'PRA_TEST_LIVE_TOKEN',
+          '--tasks',
+          'g2_read_01',
+          '--runs-per-task',
+          '1',
+          '--json',
+        ],
+        {
+          env: {
+            ...process.env,
+            PRA_TEST_LIVE_TOKEN: testSecret,
+          },
+        },
+      );
+      assert.equal(liveRun.status, 0, `live_real_model CLI 失败：stderr=${liveRun.stderr}`);
+      assert.equal(seenAuthHeader, `Bearer ${testSecret}`);
+      assert.equal(liveRun.stdout.includes(testSecret), false, 'stdout 严禁回显 API Key 原文');
+      assert.equal(liveRun.stderr.includes(testSecret), false, 'stderr 严禁回显 API Key 原文');
+      const parsedLive = JSON.parse(liveRun.stdout) as {
+        ok: boolean;
+        execution_mode: string;
+        summary: { total_runs: number; total_usage: { input_tokens: number; output_tokens: number } };
+      };
+      assert.equal(parsedLive.ok, true);
+      assert.equal(parsedLive.execution_mode, 'live_real_model');
+      assert.equal(parsedLive.summary.total_runs, 1);
+      assert.equal(parsedLive.summary.total_usage.input_tokens, 310);
+      assert.equal(parsedLive.summary.total_usage.output_tokens, 24);
+    } finally {
+      await mockLiveServer.close();
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
