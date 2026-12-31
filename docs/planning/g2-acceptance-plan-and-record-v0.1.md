@@ -106,11 +106,28 @@
 | JSON / Manifest / 相对链接核验 | Python 校验全部非 `tsconfig.json` JSON、`PROJECT_MANIFEST.json` 路径及改动/新增文档相对链接 | JSON `17/17` 解析通过；缺失 Manifest 路径 `0`；相对链接 `82/82` 有效；`runtime_implemented=false`、`automatic_installation=false` |
 | 静态 TypeScript 卫生审计 | `test/e2e/*.ts` 静态检查 | `AUDIT_ISSUES: 0` |
 
-## 5. 未执行的真实 G2 验收前置项与检查限制
+## 5. 未执行的真实 G2 验收前置项与目标机操作命令
 
 1. **未执行的编译与 Schema 工具检查（环境约束）**：本轮遵守“不安装新包与环境”约束，未执行 `npm install`、`npm run typecheck`（`tsc --noEmit`）、`npm run build`（`tsc`）及 `ajv/dist/2020` JSON Schema 校验；上述项以“未执行”如实记账，不标为通过。
 2. **目标宿主机待完成的 G2 正式验收前置项**（全部完成并归档实测回执前，不得将 `PROJECT_MANIFEST.json` 的 `runtime_implemented` 或 `automatic_installation` 升级为 `true`）：
-   - 在已安装 OpenClaw Gateway（`openclaw/plugin-sdk/tool-plugin >= 2026.5.17`，参考 [宿主与模型适配规范及能力核查记录](../integration/host-adapter.md)）的目标机上完成真实插件包构建与 `openclaw plugins validate` 校验；
-   - 将 `OpenAiCompatibleModelAdapter` 指向真实本地或远端兼容模型（设置 `execution_mode: 'live_real_model'`），执行全部 15 项任务 × 3 次 = 45 次实测，如实记录成功率、错误引用数、失败类别、token 与 45 次延迟分布（中位数 + p95），并在取得实际提供者账单口径时统计成本；
-   - 依据导出的逐条事实清单，由人工评委按事实逐条完成语义支持评分，报告分母与评委分歧（禁止模型自评替代）；
-   - 邀请真实首用试用者完成上手流程与公开样例试用，经 `buildFirstRunUserTrialSummary` 如实汇总人数、完成率、状态理解度与失败/困惑记录。
+   - 在已安装 OpenClaw Gateway（`openclaw >= 2026.5.17`，参考 [宿主与模型适配规范及能力核查记录](../integration/host-adapter.md) 与 [薄 OpenClaw 插件包说明](../../packages/openclaw-plugin/README.md)）的目标机上完成真实插件包构建与 `openclaw plugins validate --entry ./dist/index.js` 校验；
+   - 使用目标机 CLI 运行器 [`research-core/test/e2e/run-g2-live.mjs`](../../research-core/test/e2e/run-g2-live.mjs) 接入真实本地或远端兼容模型，执行全部 15 项任务 × 3 次 = 45 次实测并导出待人工评分模板：
+     ```bash
+     export PRA_MODEL_API_KEY="<你的受控模型密钥>"   # 本地无鉴权端点（如 Ollama）可省略 --api-key-env
+     node research-core/test/e2e/run-g2-live.mjs \
+       --mode live_real_model \
+       --base-url "http://127.0.0.1:11434/v1" \
+       --model "qwen2.5:14b" \
+       --provider-id "local-ollama" \
+       --runs-per-task 3 \
+       --out-dir /tmp/pra-g2-live-run
+     ```
+   - 由人工评委按事实逐条填写 `human-scoring-template.json`（禁止模型自评替代），并招募真实首用试用者如实填写 `first-run-trials-template.json`（`is_simulated_demo: false`），再执行最终汇总（有真实提供者账单时追加 `--billed-usd` 与 `--billing-source`）：
+     ```bash
+     node research-core/test/e2e/run-g2-live.mjs \
+       --aggregate-only \
+       --runs-file /tmp/pra-g2-live-run/g2-runs.json \
+       --scores-file /tmp/pra-g2-live-run/human-scoring-filled.json \
+       --trials-file /tmp/pra-g2-live-run/first-run-trials-filled.json \
+       --out-file /tmp/pra-g2-live-run/g2-final-summary.json
+     ```

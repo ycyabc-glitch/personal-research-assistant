@@ -125,11 +125,11 @@ flowchart LR
 
 ---
 
-## 6. 进入 G2（N10）的前置条件（尚未完成）
+## 6. 薄插件壳层进展与进入 G2 正式验收的前置条件（目标机待执行）
 
-1. **在真实目标机安装并锁定单一 OpenClaw 版本**（例如 `v2026.12.23` 及推荐 Node 26 + `typebox`），基于本仓库 `HostPort` 编写薄插件包并通过 `openclaw plugins build --check` 与 `openclaw plugins validate`。
-2. **接入真实模型提供方**（本地 Ollama / vLLM 或受控远端兼容端点，凭据经宿主 SecretRef 注入，绝不入库）。
-3. **执行 G2 评测与首用试验（N10）**：
-   - 阅读、比较、证据不足各 5 个任务共 15 任务 × 3 次（45 次运行），预先固定评分表，人工逐条事实评分并报告成功率、错误引用数、完整/阶段交付数、失败类别、调用量、token 与延迟（中位数与 p95，声明 45 次小样本限制）；
-   - 邀请真实试用者完成首用流程并如实记录结果；
-   - 仅在取得上述全部 G2 执行证据后，才评估是否将 `PROJECT_MANIFEST.json` 的 `runtime_implemented` 升级。
+1. **薄 OpenClaw 插件包壳层已落盘（待目标机真实校验）**：[`packages/openclaw-plugin/`](../../packages/openclaw-plugin/README.md) 已实现原生 `openclaw.plugin.json`、`package.json`（`openclaw.extensions` / `openclaw.runtimeExtensions` / `compat.pluginApi >= 2026.5.17`）、15 个 `pra_*` 工具的 `contextVersion: 2` 工厂、`AsyncLocalStorage.snapshot()` 守卫绑定、`details.sourceReply` 原文直交、顶层保留键零冲突检查、`command:stop` 与 `gateway:shutdown` Hook，并通过模拟宿主契约探针（`npm --prefix packages/openclaw-plugin test`）。**仍须在安装有真实 OpenClaw（例如 `v2026.12.23` 与 Node ≥ 24.16.0 / 推荐 Node 26）的目标机上执行 `npm install && npm run build && openclaw plugins validate --entry ./dist/index.js`**。
+2. **接入真实模型提供方**：本地 Ollama / vLLM 或受控远端兼容端点，密钥仅经环境变量名（`modelApiKeyEnvVar` / `--api-key-env`）或宿主 SecretRef 注入，绝不入库或回显。
+3. **执行 G2 正式评测与首用试验**：
+   - 使用 [`research-core/test/e2e/run-g2-live.mjs`](../../research-core/test/e2e/run-g2-live.mjs) 在目标机执行阅读、比较、证据不足各 5 个任务共 15 任务 × 3 次（45 次实测），导出人工评分空白模板并由人工评委按事实逐条评分（`--aggregate-only --scores-file ...`），报告成功率、错误引用数、完整/阶段交付数、失败类别、调用量、token 与 45 次延迟分布（中位数与 p95，声明小样本限制）；
+   - 邀请真实试用者完成首用流程并经 `--trials-file` 如实汇总（排除模拟演示）；
+   - 仅在取得上述全部 G2 执行证据（`g2_acceptance_eligible === true`）后，才评估是否将 `PROJECT_MANIFEST.json` 的 `runtime_implemented` 升级。

@@ -250,7 +250,8 @@ const visible = listVisibleContentObjects(db, project.project_id);
 - `test/e2e/g2-tasks.ts`：预固定的 15 项公开虚构评测任务集（阅读 5 项 `g2_read_01..05`、比较 5 项 `g2_cmp_01..05` 含组件甲 2.1 vs 组件乙 1.4、证据不足 5 项 `g2_insuff_01..05` 预期 `delivered_partial` + `Waiting`），全部使用 `*.example.invalid` 虚构 URI 与模拟文本。
 - `test/e2e/g2-harness.ts`：`runSingleG2Task`、`runG2BenchmarkSuite`、`summarizeG2BenchmarkReport`（报告成功率、错误引用数、完整/阶段交付数、失败分类、调用量/token 与 45 次中位数/p95 耗时并附小样本限制说明；无真实提供者账单口径时拒绝编造单价；`local_stub_dry_run` 强制保持 `g2_acceptance_eligible = false`）、`aggregateHumanFactScores`（硬拒绝任何 `rater_kind !== 'human'` 模型自评，精确报告事实分母与多评委分歧率）与 `buildFirstRunUserTrialSummary`（严格排除 `is_simulated_demo: true` 公开模拟演示，仅统计真实首用者记录）。
 - `test/e2e/first-run-script.mjs`：零依赖首用引导与配置加载 CLI（`node test/e2e/first-run-script.mjs --profile ../profiles/example.json --non-interactive`），校验 AssistantProfile 结构并如实输出 `profile_ready` / `needs_runtime_binding`（及 `--no-starter` 下的 `blocked_on_project_read`），绝不伪造 `runtime_configured` / `runtime_trial_passed`。
-- `test/e2e/g2-e2e.test.ts`：自动化端到端测试套件（被 `npm test` 自动纳入），覆盖 15×3 = 45 次本地回环桩完整干跑、E10/E12 负例失败归因与零错误交付、人工评分反自评与真实首用反演示替代、首用 CLI 真进程验证及 E16 TCP 断连后核对与精确预算一次结算。
-- 预固定评分表、本机 45 次干跑实测统计与目标机 G2 正式验收前置清单见 [G2 评测方案、本机干跑回执与待测边界](../docs/planning/g2-acceptance-plan-and-record-v0.1.md)。
+- `test/e2e/run-g2-live.mjs`：面向目标宿主机的 G2 评测与汇总 CLI（支持 `--mode local_stub_dry_run | live_real_model` 导出 `g2-runs.json`、`g2-summary.json`、人工逐事实评分空白模板与首用记录模板，以及 `--aggregate-only` 合并人工评分、真实首用者记录与真实账单口径；禁止命令行直接传明文 `--api-key`，仅支持 `--api-key-env <ENV>` 且零回显）。
+- `test/e2e/g2-e2e.test.ts`：自动化端到端测试套件（被 `npm test` 自动纳入），覆盖 15×3 = 45 次本地回环桩完整干跑、E10/E12 负例失败归因与零错误交付、人工评分反自评与真实首用反演示替代、首用 CLI 真进程验证、E16 TCP 断连后核对精确结算，以及 `run-g2-live.mjs` 导出/聚合/防密钥泄漏检验。
+- 预固定评分表、本机 45 次干跑实测统计与目标机 G2 正式验收前置清单见 [G2 评测方案、本机干跑回执与待测边界](../docs/planning/g2-acceptance-plan-and-record-v0.1.md)；配套薄 OpenClaw 插件包壳层见 [packages/openclaw-plugin/](../packages/openclaw-plugin/README.md)。
 
 边界说明：本机 15×3 干跑运行于 `local_stub_dry_run`（本地回环 HTTP 桩），绝不等价于真实 OpenClaw 宿主、真实模型推理、人工逐事实评分或真实首用者试验结果；`PROJECT_MANIFEST.json` 的 `runtime_implemented` 与 `automatic_installation` 维持 `false`。

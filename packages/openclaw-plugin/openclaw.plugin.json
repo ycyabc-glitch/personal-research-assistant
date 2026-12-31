@@ -1,0 +1,142 @@
+{
+  "id": "personal-research-assistant",
+  "name": "Personal Research Assistant",
+  "description": "Evidence-traceable personal research workflow tools backed by Research Core (SQLite, V0-V4 validation, and controlled delivery).",
+  "version": "0.1.0",
+  "categories": [
+    "research"
+  ],
+  "recommendedPrompts": [
+    "Compare two technical notes with paragraph-level citations and explicit evidence gaps.",
+    "Summarize a document while separating direct facts, inferences, and open questions.",
+    "Inspect validation status and evidence anchors for my current research task."
+  ],
+  "contracts": {
+    "tools": [
+      "pra_research_create",
+      "pra_research_revise",
+      "pra_research_inspect",
+      "pra_source_ingest",
+      "pra_evidence_search",
+      "pra_evidence_anchor_create",
+      "pra_claim_propose",
+      "pra_evidence_link_propose",
+      "pra_snapshot_seal",
+      "pra_report_compose",
+      "pra_report_validate",
+      "pra_report_deliver",
+      "pra_research_resume",
+      "pra_research_cancel",
+      "pra_operation_inspect"
+    ]
+  },
+  "toolMetadata": {
+    "pra_research_create": { "optional": true },
+    "pra_research_revise": { "optional": true },
+    "pra_research_inspect": { "optional": false },
+    "pra_source_ingest": { "optional": true },
+    "pra_evidence_search": { "optional": true },
+    "pra_evidence_anchor_create": { "optional": true },
+    "pra_claim_propose": { "optional": true },
+    "pra_evidence_link_propose": { "optional": true },
+    "pra_snapshot_seal": { "optional": true },
+    "pra_report_compose": { "optional": true },
+    "pra_report_validate": { "optional": true },
+    "pra_report_deliver": { "optional": true },
+    "pra_research_resume": { "optional": true },
+    "pra_research_cancel": { "optional": true },
+    "pra_operation_inspect": { "optional": false }
+  },
+  "uiHints": {
+    "dataDir": {
+      "label": "Research Core Data Directory",
+      "placeholder": "~/.local/share/personal-research-assistant",
+      "sensitive": false
+    },
+    "projectId": {
+      "label": "Project ID (optional)",
+      "placeholder": "prj_...",
+      "sensitive": false
+    },
+    "ownerIds": {
+      "label": "Trusted Owner Sender/Profile IDs",
+      "sensitive": false
+    },
+    "modelBaseUrl": {
+      "label": "OpenAI-Compatible Model Base URL",
+      "placeholder": "http://127.0.0.1:11434/v1",
+      "sensitive": false
+    },
+    "modelId": {
+      "label": "Model Identifier",
+      "placeholder": "qwen2.5:14b",
+      "sensitive": false
+    },
+    "modelApiKeyEnvVar": {
+      "label": "Model API Key Environment Variable Name (never raw secret)",
+      "placeholder": "PRA_MODEL_API_KEY",
+      "sensitive": false
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "dataDir": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Local directory storing research.db, immutable content objects, and runner.lock."
+      },
+      "projectId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional existing Research Core project_id; created lazily if omitted."
+      },
+      "ownerIds": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": "Optional allowlist of verified owner profile/sender IDs."
+      },
+      "allowModelWriteTools": {
+        "type": "boolean",
+        "default": true,
+        "description": "Whether non-owner model turns may call write tools within project grants (never admin)."
+      },
+      "allowDirectSourceReply": {
+        "type": "boolean",
+        "default": true,
+        "description": "Attach verified Markdown artifact to details.sourceReply on pra_report_deliver."
+      },
+      "modelProviderId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Audit identifier for the configured OpenAI-compatible provider."
+      },
+      "modelId": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Target model identifier for V2 semantic review."
+      },
+      "modelBaseUrl": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Base URL for OpenAI-compatible HTTP endpoint."
+      },
+      "modelApiKeyEnvVar": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Environment variable name holding the model API key (resolved lazily at runtime; never store raw secrets in config)."
+      },
+      "modelTimeoutMs": {
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 300000,
+        "default": 30000,
+        "description": "Per-request timeout in milliseconds for ModelPort calls."
+      }
+    }
+  }
+}
